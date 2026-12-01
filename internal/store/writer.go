@@ -36,9 +36,9 @@ func (s *Store) writeLoop(db *sql.DB) error {
 	timer := time.NewTimer(batchInterval)
 	timer.Stop()
 	defer timer.Stop()
-	flush := func() error {
+	flush := func() {
 		if len(batch) == 0 {
-			return nil
+			return
 		}
 		err := transaction(context.Background(), db, func(tx *sql.Tx) error {
 			for _, write := range batch {
@@ -49,47 +49,41 @@ func (s *Store) writeLoop(db *sql.DB) error {
 			return nil
 		})
 		if err != nil {
-			// Retain the batch and retry without growing it beyond the limit.
-			timer.Reset(batchInterval)
-			return err
+			// Isolate failed entries so healthy writes and synchronous work can proceed.
+			for _, write := range batch {
+				if err := transaction(context.Background(), db, write); err != nil {
+					s.asyncFailed.Add(1)
+				}
+			}
 		}
 		clear(batch)
 		batch = batch[:0]
 		timer.Stop()
-		return nil
 	}
-	drain := func() error {
+	drain := func() {
 		// Snapshot the queue length so producers cannot starve synchronous work.
 		queued := len(s.async)
 		for range queued {
 			if len(batch) == batchSize {
-				if err := flush(); err != nil {
-					return err
-				}
+				flush()
 			}
 			batch = append(batch, <-s.async)
 		}
-		return flush()
+		flush()
 	}
 	for {
-		async := s.async
-		if len(batch) == batchSize {
-			async = nil
-		}
 		select {
 		case <-s.stop:
-			return drain()
+			drain()
+			return nil
 		case request := <-s.writes:
 			if err := request.ctx.Err(); err != nil {
 				request.result <- err
 				continue
 			}
-			if err := drain(); err != nil {
-				request.result <- err
-				continue
-			}
+			drain()
 			request.result <- request.run(db)
-		case write := <-async:
+		case write := <-s.async:
 			batch = append(batch, write)
 			if len(batch) == 1 {
 				timer.Reset(batchInterval)
@@ -143,12 +137,18 @@ func (s *Store) do(ctx context.Context, write func(*sql.Tx) error) error {
 }
 
 func (s *Store) enqueueAsync(write func(*sql.Tx) error) {
-	s.mu.RLock()
+	if !s.mu.TryRLock() {
+		s.asyncDropped.Add(1)
+		return
+	}
 	defer s.mu.RUnlock()
 	if !s.closed {
 		select {
 		case s.async <- write:
+			return
 		case <-s.closing:
+		default:
 		}
 	}
+	s.asyncDropped.Add(1)
 }

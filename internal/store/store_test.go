@@ -134,6 +134,59 @@ func TestSaveCredDeletedAccount(t *testing.T) {
 	}
 }
 
+func TestSaveCredSurvivesAsyncWriteFailure(t *testing.T) {
+	s, dir := newTestStore(t)
+	insertTestAccount(t, s)
+	ctx := context.Background()
+	for index := range 2 {
+		if !s.RecordUsage(UsageRecord{At: 1796083200, Status: "ok", Input: 11, Output: 7}) {
+			t.Fatal("usage was dropped")
+		}
+		if index == 0 {
+			s.enqueueAsync(func(tx *sql.Tx) error {
+				if _, err := tx.Exec(`INSERT INTO settings(k, v) VALUES ('failed_async', 'rollback')`); err != nil {
+					return err
+				}
+				return errors.New("persistent async write failure")
+			})
+		}
+	}
+	cred := []byte{0x91, 0x92, 0x93}
+	if err := s.SaveCred(ctx, "acc-1", cred, 2, 200, 150); err != nil {
+		t.Errorf("SaveCred() after an unrelated async failure: %v", err)
+	}
+	db := independentDB(t, filepath.Join(dir, "pool.db"))
+	var gotCred []byte
+	var version, accessExp, refreshedAt int64
+	if err := db.QueryRow(`SELECT cred, cred_version, access_exp, refreshed_at FROM accounts WHERE id = 'acc-1'`).
+		Scan(&gotCred, &version, &accessExp, &refreshedAt); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotCred, cred) || version != 2 || accessExp != 200 || refreshedAt != 150 {
+		t.Error("credential update was not committed after an unrelated async failure")
+	}
+	var count, requests, input, output int64
+	if err := db.QueryRow(`SELECT COUNT(*) FROM usage`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT COALESCE(SUM(requests), 0), COALESCE(SUM(input), 0), COALESCE(SUM(output), 0) FROM usage_daily`).
+		Scan(&requests, &input, &output); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 || requests != 2 || input != 22 || output != 14 {
+		t.Errorf("healthy usage after async failure = %d/%d/%d/%d, want 2/2/22/14", count, requests, input, output)
+	}
+	if _, err := s.GetSetting(ctx, "failed_async"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("failed async transaction was not rolled back, error = %v", err)
+	}
+	if err := s.SaveCred(ctx, "missing", cred, 2, 200, 150); !errors.Is(err, ErrNotFound) {
+		t.Errorf("SaveCred() for a missing account = %v, want ErrNotFound", err)
+	}
+	if got := s.asyncFailed.Load(); got != 1 {
+		t.Errorf("failed async writes = %d, want 1", got)
+	}
+}
+
 func TestUsageBatchingAndDaily(t *testing.T) {
 	s, dir := newTestStore(t)
 	for range 1000 {
@@ -435,6 +488,67 @@ func TestRecordUsageNonblockingWhenFull(t *testing.T) {
 	}
 }
 
+func TestAsyncWritesNonblockingWhenFull(t *testing.T) {
+	for _, item := range []struct {
+		name    string
+		enqueue func(*Store)
+	}{
+		{"SetAccountStateAsync", func(s *Store) { s.SetAccountStateAsync("acc-1", "cooldown", "rate_limit", 500) }},
+		{"Audit", func(s *Store) { s.Audit("admin", "test", "acc-1") }},
+	} {
+		t.Run(item.name, func(t *testing.T) {
+			s, _ := newTestStore(t)
+			account := insertTestAccount(t, s)
+			started, release := make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+			writerResult := make(chan error, 1)
+			go func() {
+				writerResult <- s.do(context.Background(), func(*sql.Tx) error {
+					close(started)
+					<-release
+					return nil
+				})
+			}()
+			<-started
+			for range 8192 {
+				if !s.RecordUsage(UsageRecord{At: 1796083200, Status: "ok"}) {
+					t.Fatal("usage queue filled before 8192 entries")
+				}
+			}
+			done := make(chan struct{})
+			go func() {
+				item.enqueue(s)
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Errorf("%s() blocked on a full queue", item.name)
+			}
+			releaseOnce.Do(func() { close(release) })
+			if err := <-writerResult; err != nil {
+				t.Fatal(err)
+			}
+			<-done
+			if err := s.PutSetting(context.Background(), "barrier", "1"); err != nil {
+				t.Fatal(err)
+			}
+			accounts, err := s.LoadAccounts(context.Background())
+			if err != nil || !reflect.DeepEqual(accounts, []AccountRow{account}) {
+				t.Errorf("dropped state update changed the account, error = %v", err)
+			}
+			audit, err := s.ListAudit(context.Background(), 1)
+			if err != nil || len(audit) != 0 {
+				t.Errorf("dropped audit was persisted, error = %v", err)
+			}
+			if got := s.asyncDropped.Load(); got != 1 {
+				t.Errorf("dropped async writes = %d, want 1", got)
+			}
+		})
+	}
+}
+
 func TestUsageFlushesOnTimer(t *testing.T) {
 	s, dir := newTestStore(t)
 	if !s.RecordUsage(UsageRecord{At: 1796083200, Status: "ok"}) {
@@ -599,62 +713,51 @@ func TestBackupRejectsLiveDatabase(t *testing.T) {
 	}
 }
 
-func TestCloseUnblocksAsyncProducerAfterWriteFailure(t *testing.T) {
-	s, err := Open(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := errors.New("persistent write failure")
-	var failing atomic.Bool
-	failing.Store(true)
-	firstFailure := make(chan struct{})
-	var first sync.Once
-	s.enqueueAsync(func(*sql.Tx) error {
-		if failing.Load() {
-			first.Do(func() { close(firstFailure) })
-			return want
-		}
-		return nil
-	})
-	for range 255 {
-		if !s.RecordUsage(UsageRecord{At: 1796083200, Status: "ok"}) {
-			t.Fatal("initial usage batch was dropped")
-		}
-	}
-	<-firstFailure
-	for range 8192 {
-		if !s.RecordUsage(UsageRecord{At: 1796083200, Status: "ok"}) {
-			t.Fatal("usage queue filled before 8192 entries")
-		}
-	}
-	auditDone := make(chan struct{})
+func TestCloseDrainsUsageAfterAsyncWriteFailure(t *testing.T) {
+	s, dir := newTestStore(t)
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	writerResult := make(chan error, 1)
 	go func() {
-		s.Audit("admin", "test", "account")
-		close(auditDone)
+		writerResult <- s.do(context.Background(), func(*sql.Tx) error {
+			close(started)
+			<-release
+			return nil
+		})
 	}()
-	deadline := time.Now().Add(time.Second)
-	for s.mu.TryLock() {
-		s.mu.Unlock()
-		if time.Now().After(deadline) {
-			failing.Store(false)
-			s.Close()
-			t.Fatal("audit producer never entered the full queue")
+	<-started
+	s.enqueueAsync(func(*sql.Tx) error { return errors.New("persistent async write failure") })
+	for range 512 {
+		if !s.RecordUsage(UsageRecord{At: 1796083200, Status: "ok"}) {
+			t.Fatal("usage was dropped")
 		}
-		time.Sleep(time.Millisecond)
 	}
 	closed := make(chan error, 1)
 	go func() { closed <- s.Close() }()
+	<-s.stop
+	releaseOnce.Do(func() { close(release) })
+	if err := <-writerResult; err != nil {
+		t.Fatal(err)
+	}
 	select {
 	case err := <-closed:
-		if !errors.Is(err, want) {
-			t.Errorf("Close() error = %v, want the batch failure", err)
+		if err != nil {
+			t.Errorf("Close() after discarding a failed async write: %v", err)
 		}
-	case <-time.After(time.Second):
-		t.Error("Close() blocked behind an async producer with a full queue and failing batch")
-		failing.Store(false)
-		if err := <-closed; err != nil {
-			t.Errorf("Close() after recovery: %v", err)
-		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() blocked after an async write failure")
 	}
-	<-auditDone
+	db := independentDB(t, filepath.Join(dir, "pool.db"))
+	var count, requests int64
+	if err := db.QueryRow(`SELECT (SELECT COUNT(*) FROM usage), (SELECT COALESCE(SUM(requests), 0) FROM usage_daily)`).
+		Scan(&count, &requests); err != nil {
+		t.Fatal(err)
+	}
+	if count != 512 || requests != 512 {
+		t.Errorf("Close() persisted %d/%d healthy usage records, want 512/512", count, requests)
+	}
+	if got := s.asyncFailed.Load(); got != 1 {
+		t.Errorf("failed async writes after Close() = %d, want 1", got)
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	_ "modernc.org/sqlite"
 )
@@ -34,6 +35,9 @@ type Store struct {
 	closeOnce sync.Once
 	closeErr  error
 	writerErr error
+
+	asyncFailed  atomic.Uint64 // Async writes discarded after individual transaction failure.
+	asyncDropped atomic.Uint64 // State and audit writes discarded during enqueue.
 }
 
 func Open(dir string) (*Store, error) {
