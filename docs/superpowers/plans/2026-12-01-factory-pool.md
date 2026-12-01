@@ -138,7 +138,9 @@ docs/upstream.md                  核实过的上游参数及出处（Task 15）
 | `QuotaPatterns` | `quota_patterns` | 默认 `["quota","usage limit","insufficient credit"]`，匹配时不区分大小写 |
 | `QuotaCooldown` | `quota_cooldown` | 写成时长字符串，默认 `"1h"` |
 
-`Validate`：每个 URL 要么为空，要么是 http(s) 绝对地址；`TokenFormat` 只能是 `json` 或 `form`；`StaticHeaders` 里不能出现 `authorization`、`x-api-key`、`host`、`content-length`。
+`Validate`：`MessagesURL` 必须非空且是 http(s) 绝对地址；其余四个 URL 要么为空，要么是 http(s) 绝对地址；`QuotaCooldown` 必须能被 `time.ParseDuration` 解析且严格大于 0；`TokenFormat` 只能是 `json` 或 `form`；`StaticHeaders` 里不能出现 `authorization`、`x-api-key`、`host`、`content-length`。
+
+> 执行期裁定 T1-c（已实现）：`MessagesURL` 和 `QuotaCooldown` 的强制要求是在 Task 1 审查后加的。`Validate` 是管理员在线改上游配置时唯一的守门人，空的 `MessagesURL` 会让网关一个请求都发不出去，无法解析的 `QuotaCooldown` 会让额度耗尽的账号被反复命中。后续任务不要把这两条放宽回去。
 
 - [ ] **Step 1: 写失败测试。**
 
@@ -767,7 +769,7 @@ func (a *API) Import(ctx, text string) []ImportResult
 | `GET` / `POST` / `PATCH` / `DELETE` `/admin/api/members[/{id}]` | 只有 POST 的响应包含明文密钥 `key` |
 | `GET /admin/api/usage?group_by=&from=&to=` | 用量查询 |
 | `GET` / `PUT /admin/api/models` | `PUT` 整表替换后立即生效 |
-| `GET` / `PUT /admin/api/upstream` | `PUT` 前先 `Validate`，通过后存入 settings 的 `upstream` 键，并立即生效 |
+| `GET` / `PUT /admin/api/upstream` | `PUT` 前先 `Validate`，通过后存入 settings 的 `upstream` 键，并立即生效。**反序列化必须以 `DefaultUpstream()` 为底**，不能解进零值 `Upstream{}`——否则请求里省略 `messages_url` 或 `quota_cooldown` 会被裁定 T1-c 的校验拒掉 |
 | `POST /admin/api/refresh/resume` | 恢复续期 |
 | `GET /admin/api/audit?limit=` | 审计日志 |
 | `GET /metrics` | 需要管理员令牌。指标包括 `fp_accounts{state}`、`fp_inflight`、`fp_queue_waiting`、`fp_refresh_total{result}`、`fp_unpersisted_tokens`，以及 Task 8 的指标 |
@@ -860,10 +862,10 @@ func (a *App) SafeMode() bool
 ```
 
 **`New` 的步骤：**
-1. `store.Open(DataDir)`。
+1. `store.Open(DataDir)`。它负责 `MkdirAll(DataDir)`，必须排在第 2 步之前：`vault.LoadOrCreateKey` 要求父目录已经存在。
 2. 加载主密钥：设置了 `FP_MASTER_KEY` 就用它，否则用 `DataDir/master.key` 文件。
 3. 加载管理员令牌：设置了 `FP_ADMIN_TOKEN` 就用它；否则读取 `DataDir/admin.token`，文件不存在时生成一个，权限 0600，并在日志里提示文件路径（不打印令牌本身）。内存中只保留摘要。
-4. 读取上游配置：从 settings 的 `upstream` 键读取，没有就写入 `DefaultUpstream()`。
+4. 读取上游配置：从 settings 的 `upstream` 键读取，没有就写入 `DefaultUpstream()`。**读到的 JSON 必须反序列化到 `DefaultUpstream()` 之上**，不能解进零值 `Upstream{}`，这样早期存下的、缺字段的配置仍能通过裁定 T1-c 的校验。
 5. 加载模型映射和成员。
 6. 加载账号：逐个 `OpenCred`，然后 `pool.Upsert`。解密失败的账号标记为 NeedsLogin，`LastError` 设为 `"凭据无法解密"`。
 7. 如果 meta 中 `backup_snapshot=="1"`，进入安全模式：创建 `Refresher` 时传入 `Paused=true`。`Resume` 先 `SetMeta("backup_snapshot","")`，再调用 `Refresher.Resume()`。
