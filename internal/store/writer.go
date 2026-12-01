@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -33,10 +34,12 @@ func (s *Store) runWriter(db *sql.DB, ready chan<- error) {
 
 func (s *Store) writeLoop(db *sql.DB) error {
 	batch := make([]func(*sql.Tx) error, 0, batchSize)
+	var closeDropped uint64
+	var closeLastErr error
 	timer := time.NewTimer(batchInterval)
 	timer.Stop()
 	defer timer.Stop()
-	flush := func() {
+	flush := func(final bool) {
 		if len(batch) == 0 {
 			return
 		}
@@ -53,6 +56,10 @@ func (s *Store) writeLoop(db *sql.DB) error {
 			for _, write := range batch {
 				if err := transaction(context.Background(), db, write); err != nil {
 					s.asyncFailed.Add(1)
+					if final {
+						closeDropped++
+						closeLastErr = err
+					}
 				}
 			}
 		}
@@ -60,28 +67,31 @@ func (s *Store) writeLoop(db *sql.DB) error {
 		batch = batch[:0]
 		timer.Stop()
 	}
-	drain := func() {
+	drain := func(final bool) {
 		// Snapshot the queue length so producers cannot starve synchronous work.
 		queued := len(s.async)
 		for range queued {
 			if len(batch) == batchSize {
-				flush()
+				flush(final)
 			}
 			batch = append(batch, <-s.async)
 		}
-		flush()
+		flush(final)
 	}
 	for {
 		select {
 		case <-s.stop:
-			drain()
+			drain(true)
+			if closeDropped > 0 {
+				return fmt.Errorf("store: discarded %d async writes during close: %w", closeDropped, closeLastErr)
+			}
 			return nil
 		case request := <-s.writes:
 			if err := request.ctx.Err(); err != nil {
 				request.result <- err
 				continue
 			}
-			drain()
+			drain(false)
 			request.result <- request.run(db)
 		case write := <-s.async:
 			batch = append(batch, write)
@@ -89,10 +99,10 @@ func (s *Store) writeLoop(db *sql.DB) error {
 				timer.Reset(batchInterval)
 			}
 			if len(batch) == batchSize {
-				flush()
+				flush(false)
 			}
 		case <-timer.C:
-			flush()
+			flush(false)
 		}
 	}
 }
@@ -146,7 +156,6 @@ func (s *Store) enqueueAsync(write func(*sql.Tx) error) {
 		select {
 		case s.async <- write:
 			return
-		case <-s.closing:
 		default:
 		}
 	}

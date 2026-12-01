@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -545,6 +546,9 @@ func TestAsyncWritesNonblockingWhenFull(t *testing.T) {
 			if got := s.asyncDropped.Load(); got != 1 {
 				t.Errorf("dropped async writes = %d, want 1", got)
 			}
+			if err := s.Close(); err != nil {
+				t.Errorf("Close() after a steady-state drop: %v", err)
+			}
 		})
 	}
 }
@@ -714,7 +718,12 @@ func TestBackupRejectsLiveDatabase(t *testing.T) {
 }
 
 func TestCloseDrainsUsageAfterAsyncWriteFailure(t *testing.T) {
-	s, dir := newTestStore(t)
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
 	started, release := make(chan struct{}), make(chan struct{})
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
@@ -742,8 +751,14 @@ func TestCloseDrainsUsageAfterAsyncWriteFailure(t *testing.T) {
 	}
 	select {
 	case err := <-closed:
-		if err != nil {
-			t.Errorf("Close() after discarding a failed async write: %v", err)
+		if err == nil {
+			t.Fatal("Close() after discarding a failed async write returned nil")
+		}
+		if !strings.Contains(err.Error(), "discarded 1 async writes") {
+			t.Errorf("Close() error = %v, want discarded count", err)
+		}
+		if !strings.Contains(err.Error(), "persistent async write failure") {
+			t.Errorf("Close() error = %v, want last async write error", err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Close() blocked after an async write failure")

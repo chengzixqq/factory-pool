@@ -24,11 +24,10 @@ type Store struct {
 	path   string
 	lock   *os.File
 
-	writes  chan writeRequest
-	async   chan func(*sql.Tx) error
-	closing chan struct{}
-	stop    chan struct{}
-	done    chan struct{}
+	writes chan writeRequest
+	async  chan func(*sql.Tx) error
+	stop   chan struct{}
+	done   chan struct{}
 
 	mu        sync.RWMutex
 	closed    bool
@@ -68,13 +67,12 @@ func Open(dir string) (*Store, error) {
 	writeDB.SetMaxOpenConns(1)
 	writeDB.SetMaxIdleConns(1)
 	s := &Store{
-		path:    path,
-		lock:    lock,
-		writes:  make(chan writeRequest),
-		async:   make(chan func(*sql.Tx) error, 8192),
-		closing: make(chan struct{}),
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
+		path:   path,
+		lock:   lock,
+		writes: make(chan writeRequest),
+		async:  make(chan func(*sql.Tx) error, 8192),
+		stop:   make(chan struct{}),
+		done:   make(chan struct{}),
 	}
 	ready := make(chan error, 1)
 	go s.runWriter(writeDB, ready)
@@ -109,8 +107,6 @@ func sqliteDSN(path string, readOnly bool) string {
 
 func (s *Store) Close() error {
 	s.closeOnce.Do(func() {
-		// Release producers waiting for queue capacity before waiting for their locks.
-		close(s.closing)
 		s.mu.Lock()
 		s.closed = true
 		close(s.stop)
