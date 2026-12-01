@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 )
 
 type Upstream struct {
@@ -33,6 +34,9 @@ func DefaultUpstream() Upstream {
 }
 
 func (u Upstream) Validate() error {
+	if u.MessagesURL == "" {
+		return errors.New("messages_url must be an absolute HTTP or HTTPS URL")
+	}
 	for _, field := range []struct{ name, value string }{
 		{"messages_url", u.MessagesURL},
 		{"count_tokens_url", u.CountTokensURL},
@@ -56,6 +60,9 @@ func (u Upstream) Validate() error {
 		case "authorization", "x-api-key", "host", "content-length":
 			return fmt.Errorf("static_headers must not contain %s", lower)
 		}
+	}
+	if cooldown, err := time.ParseDuration(u.QuotaCooldown); err != nil || cooldown <= 0 {
+		return errors.New("quota_cooldown must be a positive duration")
 	}
 	return nil
 }

@@ -77,6 +77,22 @@ func TestUpstreamValidate(t *testing.T) {
 	if err := upstream.Validate(); err != nil {
 		t.Fatalf("default upstream failed validation: %v", err)
 	}
+	t.Run("empty messages URL", func(t *testing.T) {
+		upstream := DefaultUpstream()
+		upstream.MessagesURL = ""
+		if err := upstream.Validate(); err == nil {
+			t.Error("Validate() accepted an empty messages URL")
+		}
+	})
+	for _, cooldown := range []string{"", "abc", "0s", "-1h"} {
+		t.Run("quota cooldown="+cooldown, func(t *testing.T) {
+			upstream := DefaultUpstream()
+			upstream.QuotaCooldown = cooldown
+			if err := upstream.Validate(); err == nil {
+				t.Errorf("Validate() accepted quota cooldown %q", cooldown)
+			}
+		})
+	}
 	for _, name := range []string{"Authorization", "X-API-Key", "Host", "content-length"} {
 		upstream.StaticHeaders = map[string]string{name: "test"}
 		if err := upstream.Validate(); err == nil {
