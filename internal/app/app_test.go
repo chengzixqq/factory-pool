@@ -24,6 +24,7 @@ import (
 	"factorypool/internal/admin"
 	"factorypool/internal/config"
 	"factorypool/internal/mockupstream"
+	"factorypool/internal/pool"
 	"factorypool/internal/refresh"
 	"factorypool/internal/store"
 	"factorypool/internal/vault"
@@ -366,13 +367,14 @@ func TestStartupReplaysGuardedCredentials(t *testing.T) {
 	check(t, err)
 	v, err := vault.New(make([]byte, 32))
 	check(t, err)
-	for id, version := range map[string]int64{"behind": 1, "equal": 2, "ahead": 3, "damaged": 1} {
+	for id, version := range map[string]int64{"behind": 1, "equal": 2, "ahead": 3} {
 		cred := refresh.SealCred(v, id, "old-access", "old-refresh")
-		if id == "damaged" {
-			cred = []byte("bad ciphertext")
-		}
 		check(t, s.InsertAccount(t.Context(), store.AccountRow{ID: id, Identity: id, State: "active", Cred: cred, CredVersion: version}))
 	}
+	check(t, s.InsertAccount(t.Context(), store.AccountRow{
+		ID: "damaged", Identity: "damaged", State: "disabled", LastError: "operator disabled",
+		Cred: []byte("bad ciphertext"), CredVersion: 1,
+	}))
 	check(t, s.PutSetting(t.Context(), "upstream", `{"client_id":"legacy"}`))
 	check(t, s.Close())
 	dir := filepath.Join(cfg.DataDir, "pending-creds")
@@ -411,14 +413,61 @@ func TestStartupReplaysGuardedCredentials(t *testing.T) {
 	}
 	bad, err := a.store.LoadAccount(t.Context(), "damaged")
 	check(t, err)
-	if bad.State != "needs_login" || bad.LastError != "凭据无法解密" || a.pool.Stats().NeedsLogin != 1 {
-		t.Error("damaged account not durably marked for login")
+	if bad.State != "disabled" || bad.LastError != "operator disabled" {
+		t.Errorf("damaged account in database: state = %q, last error = %q", bad.State, bad.LastError)
+	}
+	if snap, ok := a.pool.Get("damaged"); !ok || snap.State != pool.NeedsLogin || snap.LastError != "凭据无法解密" {
+		t.Error("pool did not mark the damaged account with the decryption error")
 	}
 	var up config.Upstream
 	check(t, json.Unmarshal(request(t, a, "GET", "/admin/api/upstream", cfg.AdminToken, "", 200), &up))
 	if up.ClientID != "legacy" || up.MessagesURL != config.DefaultUpstream().MessagesURL || up.QuotaCooldown != "1h" {
 		t.Error("legacy upstream did not inherit missing defaults")
 	}
+}
+
+func TestStartupSkipsRefreshForUndecryptableAccount(t *testing.T) {
+	mock := mockupstream.New()
+	defer mock.Close()
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testConfig(t)
+		cfg.RefreshLead = time.Minute
+		s, err := store.Open(cfg.DataDir)
+		check(t, err)
+		now := time.Now()
+		seedProxy(t, s, mock.URL, refresh.TokenSet{
+			Access: "access", Refresh: mock.Issue("user"), Expires: now.Add(10 * time.Minute),
+		})
+		check(t, s.InsertAccount(t.Context(), store.AccountRow{
+			ID: "damaged", Identity: "damaged", State: "cooling", LastError: "quota",
+			CooldownUntil: now.Add(time.Hour).Unix(), AccessExp: now.Add(-time.Hour).Unix(),
+			Cred: []byte("bad ciphertext"), CredVersion: 1,
+		}))
+		check(t, s.Close())
+		a := openApp(t, cfg)
+		a.client.Transport.(*http.Transport).DisableKeepAlives = true
+		listener := newListener()
+		start(t, func(ctx context.Context) error { return a.serve(ctx, listener) })
+
+		time.Sleep(time.Minute) // Covers the entire scheduling jitter for expired accounts.
+		synctest.Wait()
+		if n := len(mock.Requests()); n != 0 {
+			t.Errorf("token requests before healthy account was due = %d, want 0", n)
+		}
+		if snap, ok := a.pool.Get("damaged"); !ok || snap.State != pool.NeedsLogin || snap.LastError != "凭据无法解密" {
+			t.Errorf("damaged account in pool: state = %s, last error = %q", snap.State, snap.LastError)
+		}
+		row, err := a.store.LoadAccount(t.Context(), "damaged")
+		check(t, err)
+		if row.State != "cooling" || row.LastError != "quota" || row.CooldownUntil != now.Add(time.Hour).Unix() {
+			t.Error("startup changed the durable cooldown")
+		}
+		time.Sleep(9 * time.Minute)
+		synctest.Wait()
+		if n := mock.RefreshCount("user"); n != 1 {
+			t.Errorf("scheduled refresh requests for healthy account = %d, want 1", n)
+		}
+	})
 }
 
 func TestMalformedSpillPreservedForRecovery(t *testing.T) {
@@ -449,14 +498,28 @@ func TestScheduledBackupRetentionAndDailyPurge(t *testing.T) {
 		cfg.BackupInterval, cfg.BackupKeep, cfg.UsageRetention = 8*time.Hour, 2, time.Hour
 		cfg.BackupDir = t.TempDir()
 		check(t, os.WriteFile(filepath.Join(cfg.BackupDir, "pool-manual.db"), nil, 0600))
-		a := openApp(t, cfg)
 		now := time.Now()
-		if !a.store.RecordUsage(store.UsageRecord{At: now.Unix()}) || !a.store.RecordUsage(store.UsageRecord{At: now.Add(24 * time.Hour).Unix()}) {
-			t.Fatal("usage setup was dropped")
+		s, err := store.Open(cfg.DataDir)
+		check(t, err)
+		for _, at := range []time.Time{now.Add(-2 * time.Hour), now, now.Add(24 * time.Hour)} {
+			if !s.RecordUsage(store.UsageRecord{At: at.Unix()}) {
+				t.Fatal("usage setup was dropped")
+			}
 		}
+		check(t, s.Close()) // Commit the detail rows before startup.
+		a := openApp(t, cfg)
 		listener := newListener()
 		stop := start(t, func(ctx context.Context) error { return a.serve(ctx, listener) })
 		synctest.Wait()
+		db, err := sql.Open("sqlite", filepath.Join(cfg.DataDir, "pool.db"))
+		check(t, err)
+		defer db.Close()
+		var n int
+		var at int64
+		check(t, db.QueryRow("SELECT count(*), min(at) FROM usage").Scan(&n, &at))
+		if n != 2 || at != now.Unix() {
+			t.Errorf("usage rows at startup = %d, oldest = %d, want 2 and %d", n, at, now.Unix())
+		}
 		time.Sleep(24 * time.Hour)
 		synctest.Wait()
 		stop()
@@ -470,11 +533,6 @@ func TestScheduledBackupRetentionAndDailyPurge(t *testing.T) {
 		if !slices.Equal(names, want) {
 			t.Errorf("backup files = %v, want %v", names, want)
 		}
-		db, err := sql.Open("sqlite", filepath.Join(cfg.DataDir, "pool.db"))
-		check(t, err)
-		defer db.Close()
-		var n int
-		var at int64
 		check(t, db.QueryRow("SELECT count(*), coalesce(max(at),0) FROM usage").Scan(&n, &at))
 		if n != 1 || at != now.Add(24*time.Hour).Unix() {
 			t.Error("daily purge did not preserve only recent detail")

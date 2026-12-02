@@ -120,10 +120,9 @@ func New(cfg config.Config, log *slog.Logger) (_ *App, err error) {
 			s.SetAccountStateAsync(snap.ID, snap.State.String(), snap.LastError, until)
 		},
 	})
-	for _, row := range accounts {
-		if err := a.loadAccount(ctx, v, row); err != nil {
-			return nil, err
-		}
+	refreshable := make([]bool, len(accounts))
+	for i, row := range accounts {
+		refreshable[i] = a.loadAccount(v, row)
 	}
 	snapshot, err := s.GetMeta(ctx, "backup_snapshot")
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -134,8 +133,10 @@ func New(cfg config.Config, log *slog.Logger) (_ *App, err error) {
 		Concurrency: cfg.RefreshConcurrency, Rate: cfg.RefreshRate, Lead: cfg.RefreshLead,
 		DataDir: cfg.DataDir, Seed: time.Now().UnixNano(), Paused: snapshot == "1", Log: log,
 	})
-	for _, row := range accounts {
-		a.refresher.Schedule(row.ID, fromUnix(row.AccessExp))
+	for i, row := range accounts {
+		if refreshable[i] {
+			a.refresher.Schedule(row.ID, fromUnix(row.AccessExp))
+		}
 	}
 
 	registry := metrics.NewRegistry()
@@ -234,7 +235,8 @@ func fromUnix(seconds int64) time.Time {
 	return time.Unix(seconds, 0)
 }
 
-func (a *App) loadAccount(ctx context.Context, v *vault.Vault, row store.AccountRow) error {
+// loadAccount returns whether the credentials can be used for scheduled refresh.
+func (a *App) loadAccount(v *vault.Vault, row store.AccountRow) bool {
 	state := pool.Disabled // Unknown persisted states must not admit leases.
 	switch row.State {
 	case "active":
@@ -246,17 +248,14 @@ func (a *App) loadAccount(ctx context.Context, v *vault.Vault, row store.Account
 	}
 	access, token, err := refresh.OpenCred(v, row.ID, row.Cred)
 	if err != nil {
-		state, row.State, row.LastError = pool.NeedsLogin, "needs_login", "凭据无法解密"
-		if err := a.store.PatchAccount(ctx, row.ID, store.AccountPatch{State: &row.State, LastError: &row.LastError}); err != nil {
-			return err
-		}
+		state, row.LastError = pool.NeedsLogin, "凭据无法解密"
 	}
 	a.pool.Upsert(pool.AccountInit{
 		ID: row.ID, Name: row.Name, Identity: row.Identity, Cap: row.Concurrency, State: state,
 		AccessToken: access, RefreshToken: token, CredVersion: row.CredVersion, AccessExp: fromUnix(row.AccessExp),
 		LastError: row.LastError, RefreshedAt: fromUnix(row.RefreshedAt), CooldownUntil: fromUnix(row.CooldownUntil),
 	})
-	return nil
+	return err == nil
 }
 
 func replayPending(ctx context.Context, dataDir string, s *store.Store, v *vault.Vault) error {
@@ -392,6 +391,12 @@ func (a *App) serve(ctx context.Context, l net.Listener) error {
 }
 
 func (a *App) maintenance(ctx context.Context) {
+	purgeUsage := func(now time.Time) {
+		if _, err := a.store.PurgeUsage(ctx, now.Add(-a.cfg.UsageRetention).Unix()); err != nil && ctx.Err() == nil {
+			a.log.Error("usage purge failed", "error", err)
+		}
+	}
+	purgeUsage(time.Now())
 	daily := time.NewTicker(24 * time.Hour)
 	defer daily.Stop()
 	var backup <-chan time.Time
@@ -405,9 +410,7 @@ func (a *App) maintenance(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-daily.C:
-			if _, err := a.store.PurgeUsage(ctx, now.Add(-a.cfg.UsageRetention).Unix()); err != nil && ctx.Err() == nil {
-				a.log.Error("usage purge failed")
-			}
+			purgeUsage(now)
 		case now := <-backup:
 			if err := a.backup(ctx, now); err != nil && ctx.Err() == nil {
 				a.log.Error("database backup or retention failed", "error", err)
