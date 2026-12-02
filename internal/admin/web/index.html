@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Factory 账号池</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div id="safe-banner" class="banner" role="alert" hidden>
+    <span>当前从备份启动，续期已暂停。确认旧实例已停止后，点击「恢复续期」。</span>
+    <button id="resume" type="button">恢复续期</button>
+  </div>
+  <header class="topbar">
+    <h1>Factory 账号池</h1>
+    <button id="logout" class="secondary" type="button" hidden>退出管理</button>
+  </header>
+  <main>
+    <p id="notice" role="status" aria-live="polite" hidden></p>
+    <noscript><p class="error">请启用 JavaScript 后使用管理台。</p></noscript>
+    <section id="login" class="card login">
+      <form id="login-form">
+        <h2>管理员登录</h2>
+        <label for="admin-token">管理员令牌</label>
+        <input id="admin-token" type="password" required autocomplete="off" spellcheck="false">
+        <p class="muted">管理员令牌仅保存在当前标签页，关闭标签页后失效。</p>
+        <button type="submit">进入管理台</button>
+      </form>
+    </section>
+    <div id="console" hidden>
+      <nav aria-label="管理台标签页">
+        <button type="button" data-tab="overview" aria-current="page">总览</button>
+        <button type="button" data-tab="accounts">账号</button>
+        <button type="button" data-tab="members">成员密钥</button>
+        <button type="button" data-tab="usage">用量</button>
+        <button type="button" data-tab="models">模型映射</button>
+        <button type="button" data-tab="upstream">上游配置</button>
+      </nav>
+      <div class="toolbar page-toolbar">
+        <span id="version" class="muted"></span>
+        <button id="reload" class="secondary" type="button">刷新当前页</button>
+      </div>
+
+      <section id="panel-overview" aria-label="总览">
+        <p id="overview-status" role="status" aria-live="polite"></p>
+        <dl class="stats">
+          <div><dt>可用账号</dt><dd id="stat-active">—</dd></div>
+          <div><dt>冷却中账号</dt><dd id="stat-cooling">—</dd></div>
+          <div><dt>需重新登录</dt><dd id="stat-needs_login">—</dd></div>
+          <div><dt>已停用账号</dt><dd id="stat-disabled">—</dd></div>
+          <div><dt>在途请求数</dt><dd id="stat-inflight">—</dd></div>
+          <div><dt>排队数</dt><dd id="stat-waiting">—</dd></div>
+          <div><dt>待保存令牌数</dt><dd id="stat-unpersisted">—</dd></div>
+        </dl>
+      </section>
+
+      <section id="panel-accounts" aria-label="账号" hidden>
+        <form id="account-filter" class="toolbar">
+          <label>状态
+            <select id="account-state">
+              <option value="">全部状态</option>
+              <option value="active">可用</option>
+              <option value="cooling">冷却中</option>
+              <option value="needs_login">需重新登录</option>
+              <option value="disabled">已停用</option>
+            </select>
+          </label>
+          <label>搜索<input id="account-query" type="search" placeholder="名称、身份或账号 ID"></label>
+          <button type="submit">查询</button>
+        </form>
+        <p id="accounts-status" role="status" aria-live="polite"></p>
+        <div class="table-wrap">
+          <table>
+            <caption class="sr-only">账号列表</caption>
+            <thead><tr><th>账号</th><th>状态 / 最近错误</th><th>并发 / 在途</th><th>访问令牌到期</th><th>操作</th></tr></thead>
+            <tbody id="accounts-body"></tbody>
+          </table>
+        </div>
+        <div class="toolbar pagination">
+          <span id="account-page">每页 50 条</span>
+          <button id="previous" class="secondary" type="button" disabled>上一页</button>
+          <button id="next" class="secondary" type="button" disabled>下一页</button>
+        </div>
+        <section class="card">
+          <h2>导入账号</h2>
+          <p>导入后请在原机器上退出 Droid 登录，该账号以后只归池子使用。</p>
+          <form id="import-form">
+            <fieldset id="import-fields">
+              <label for="import-text">刷新令牌或 JSON（每行一条，或 JSON 数组，单次最多 500 条）</label>
+              <textarea id="import-text" rows="6" required autocomplete="off" spellcheck="false"></textarea>
+              <button type="submit">导入</button>
+            </fieldset>
+          </form>
+          <p id="import-status" role="status" aria-live="polite"></p>
+          <div id="import-results" class="table-wrap results" hidden>
+            <table>
+              <caption class="sr-only">逐行导入结果</caption>
+              <thead><tr><th>行号</th><th>账号</th><th>结果</th></tr></thead>
+              <tbody id="import-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <section id="panel-members" aria-label="成员密钥" hidden>
+        <form id="member-form" class="card">
+          <fieldset id="member-fields" class="toolbar">
+            <legend>创建成员密钥</legend>
+            <label>名称<input id="member-name" autocomplete="off"></label>
+            <label>每分钟请求数（0 为不限）<input id="member-rpm" type="number" min="0" step="1" value="0" required></label>
+            <label>并发上限（0 为不限）<input id="member-concurrency" type="number" min="0" step="1" value="0" required></label>
+            <button type="submit">创建密钥</button>
+          </fieldset>
+        </form>
+        <p id="members-status" role="status" aria-live="polite"></p>
+        <div class="table-wrap">
+          <table>
+            <caption class="sr-only">成员密钥列表，限额填 0 表示不限</caption>
+            <thead><tr><th>名称 / 密钥前缀</th><th>状态</th><th>每分钟请求数</th><th>并发上限</th><th>创建时间</th><th>操作</th></tr></thead>
+            <tbody id="members-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="panel-usage" aria-label="用量" hidden>
+        <form id="usage-filter" class="toolbar">
+          <label>汇总维度<select id="usage-group"><option value="day">日期（UTC）</option><option value="member">成员</option><option value="account">账号</option><option value="model">模型</option></select></label>
+          <label>开始日期（UTC）<input id="usage-from" type="date"></label>
+          <label>结束日期（含，UTC）<input id="usage-to" type="date"></label>
+          <button type="submit">查询</button>
+        </form>
+        <p id="usage-status" role="status" aria-live="polite"></p>
+        <div class="table-wrap">
+          <table>
+            <caption class="sr-only">用量汇总</caption>
+            <thead><tr><th id="usage-key">日期（UTC）</th><th>请求数</th><th>错误数</th><th>输入令牌</th><th>输出令牌</th><th>缓存读取</th><th>缓存写入</th></tr></thead>
+            <tbody id="usage-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="panel-models" aria-label="模型映射" hidden>
+        <p id="models-status" role="status" aria-live="polite"></p>
+        <form id="models-form">
+          <fieldset id="models-fields" disabled>
+            <div class="table-wrap">
+              <table>
+                <caption class="sr-only">编辑模型映射</caption>
+                <thead><tr><th>模型别名</th><th>上游模型 ID</th><th>在模型列表中展示</th><th>操作</th></tr></thead>
+                <tbody id="models-body"></tbody>
+              </table>
+            </div>
+            <div class="toolbar"><button id="add-model" class="secondary" type="button">添加映射</button><button type="submit">保存</button></div>
+          </fieldset>
+        </form>
+      </section>
+
+      <section id="panel-upstream" aria-label="上游配置" hidden>
+        <p id="upstream-status" role="status" aria-live="polite"></p>
+        <form id="upstream-form">
+          <fieldset id="upstream-fields" disabled>
+            <label for="upstream-json">上游配置 JSON</label>
+            <textarea id="upstream-json" class="code" rows="22" required autocomplete="off" spellcheck="false"></textarea>
+            <button type="submit">校验并保存</button>
+          </fieldset>
+        </form>
+      </section>
+    </div>
+  </main>
+  <dialog id="secret-dialog" aria-labelledby="secret-title" aria-describedby="secret-warning">
+    <h2 id="secret-title">成员密钥已创建</h2>
+    <p id="secret-warning">密钥只显示这一次，请立即复制保存。</p>
+    <label for="member-secret">新成员密钥</label>
+    <textarea id="member-secret" rows="3" readonly autocomplete="off" spellcheck="false"></textarea>
+    <p id="secret-status" role="status" aria-live="polite"></p>
+    <div class="toolbar">
+      <button id="copy-secret" type="button">复制密钥</button>
+      <form method="dialog"><button class="secondary" type="submit">已保存，关闭</button></form>
+    </div>
+  </dialog>
+</body>
+</html>
