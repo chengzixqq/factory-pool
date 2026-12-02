@@ -1,12 +1,14 @@
 package admin
 
 import (
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"factorypool/internal/pool"
+	"factorypool/internal/refresh"
 	"factorypool/internal/store"
 )
 
@@ -113,8 +115,18 @@ func (a *API) setDisabled(w http.ResponseWriter, r *http.Request, disabled bool)
 	state, lastError := snapshot.State.String(), snapshot.LastError
 	if disabled {
 		state = "disabled"
+		if snapshot.State == pool.NeedsLogin || snapshot.DisabledNeedsLogin {
+			state = "disabled_needs_login"
+		}
 	} else if snapshot.State == pool.Disabled {
-		state, lastError = "active", ""
+		if snapshot.DisabledNeedsLogin {
+			state = "needs_login"
+			if lastError == "" {
+				lastError = "凭据不可用"
+			}
+		} else {
+			state, lastError = "active", ""
+		}
 	}
 	if err := a.d.Store.PatchAccount(r.Context(), id, store.AccountPatch{State: &state, LastError: &lastError}); err != nil {
 		storeError(w, err)
@@ -170,6 +182,10 @@ func (a *API) refreshAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := a.d.Refresher.RefreshNow(r.Context(), id); err != nil {
+		if errors.Is(err, refresh.ErrNoRefreshToken) {
+			writeError(w, 409, "本地刷新凭据不可用，请重新导入账号")
+			return
+		}
 		writeError(w, 502, "account refresh failed")
 		return
 	}

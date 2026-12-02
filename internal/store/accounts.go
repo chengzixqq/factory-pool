@@ -111,3 +111,20 @@ func (s *Store) DeleteAccount(ctx context.Context, id string) error {
 		return requireRow(tx.ExecContext(ctx, `DELETE FROM accounts WHERE id = ?`, id))
 	})
 }
+
+// RestoreRefreshLogin conditionally clears a refresh-origin login state.
+func (s *Store) RestoreRefreshLogin(ctx context.Context, id string, version int64, expectedState, expectedReason, newState string) (bool, error) {
+	var changed bool
+	err := s.do(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE accounts SET state = ?, last_error = ''
+			WHERE id = ? AND cred_version = ? AND (state = ? OR (state = 'disabled' AND ? = 'disabled_needs_login')) AND last_error = ?`,
+			newState, id, version, expectedState, expectedState, expectedReason)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		changed = count > 0
+		return err
+	})
+	return changed, err
+}

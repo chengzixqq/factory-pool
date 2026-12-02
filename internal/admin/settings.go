@@ -59,8 +59,8 @@ func (a *API) putUpstream(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &up) {
 		return
 	}
-	if up.Validate() != nil {
-		writeError(w, 400, "invalid upstream configuration")
+	if err := up.Validate(); err != nil {
+		writeError(w, 400, err.Error())
 		return
 	}
 	data, err := json.Marshal(up)

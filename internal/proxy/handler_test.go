@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -1035,5 +1037,55 @@ func TestWriteErrorAndUpstreamClient(t *testing.T) {
 	}
 	if transport.MaxIdleConns != 1024 || transport.MaxIdleConnsPerHost != 512 || transport.IdleConnTimeout != 90*time.Second || transport.ResponseHeaderTimeout != 123*time.Millisecond || !transport.ForceAttemptHTTP2 || client.Timeout != 0 {
 		t.Fatal("upstream transport timeouts or pooling differ from brief")
+	}
+}
+
+func TestStoppedReaderReleasesLeaseWithoutPenalty(t *testing.T) {
+	canceled := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(canceled)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {}\n\n")
+		w.(http.Flusher).Flush()
+		chunk := strings.Repeat("x", 32768)
+		for {
+			if _, err := io.WriteString(w, chunk); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			if r.Context().Err() != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+	p := pool.New(pool.Options{DefaultCap: 1})
+	p.Upsert(pool.AccountInit{ID: "socket", State: pool.Active, AccessToken: "access", AccessExp: time.Now().Add(time.Hour)})
+	up := config.DefaultUpstream()
+	up.MessagesURL = upstream.URL
+	d := Deps{Pool: p, Members: NewMembers([]store.MemberRow{memberRow()}), Models: func() *ModelMap { return NewModelMap([]store.ModelRow{{Alias: "alias", Upstream: "model"}}) }, Upstream: func() config.Upstream { return up }, HTTP: &http.Client{}, Cfg: config.Config{BodyLimit: 1 << 20, FirstByteTimeout: time.Second, StreamIdleTimeout: time.Minute}, Metrics: metrics.NewRegistry(), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Usage: &usageCollector{}}
+	server := httptest.NewServer(NewHandler(d))
+	defer server.Close()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, err = fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n%s", memberKey, len(streamRequest), streamRequest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(20 * time.Second):
+		t.Fatal("stopped reader did not cancel upstream")
+	}
+	deadline := time.Now().Add(time.Second)
+	for p.Stats().Inflight != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	snap, _ := p.Get("socket")
+	if p.Stats().Inflight != 0 || snap.State != pool.Active {
+		t.Fatalf("lease or account state: %+v %+v", p.Stats(), snap)
 	}
 }

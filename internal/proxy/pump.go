@@ -9,6 +9,8 @@ import (
 	"time"
 )
 
+const downstreamWriteTimeout = 15 * time.Second
+
 var (
 	ErrIdleTimeout = errors.New("upstream idle timeout")
 	ErrClientGone  = errors.New("client gone")
@@ -30,15 +32,30 @@ func Pump(ctx context.Context, w http.ResponseWriter, src io.Reader, prefix []by
 
 	var written int64
 	controller := http.NewResponseController(w)
+	defer controller.SetWriteDeadline(time.Time{})
+	setDeadline := func() error {
+		err := controller.SetWriteDeadline(time.Now().Add(downstreamWriteTimeout))
+		if errors.Is(err, http.ErrNotSupported) {
+			return nil
+		}
+		return err
+	}
 	forward := func(chunk []byte) error {
+		if err := setDeadline(); err != nil {
+			return ErrClientGone
+		}
 		n, err := w.Write(chunk)
 		written += int64(n)
 		if err == nil && n == len(chunk) {
-			err = controller.Flush()
+			err = setDeadline()
+			if err == nil {
+				err = controller.Flush()
+			}
 			if errors.Is(err, http.ErrNotSupported) {
 				err = nil
 			}
 		}
+		_ = controller.SetWriteDeadline(time.Time{})
 		if m != nil {
 			m.Feed(chunk)
 		}

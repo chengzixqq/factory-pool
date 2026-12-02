@@ -593,3 +593,119 @@ func TestShutdownWaitsForDetachedRotation(t *testing.T) {
 		}
 	})
 }
+
+func TestManualRefreshRestoresRefresherLoginStateAfterRestart(t *testing.T) {
+	mock := mockupstream.New()
+	defer mock.Close()
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":"invalid_grant"}`)
+	}))
+	defer bad.Close()
+	cfg := testConfig(t)
+	a, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	check(t, err)
+	up := config.DefaultUpstream()
+	up.TokenURL = mock.URL + "/token"
+	body, _ := json.Marshal(up)
+	request(t, a, "PUT", "/admin/api/upstream", cfg.AdminToken, string(body), 200)
+	importBody, _ := json.Marshal(map[string]string{"text": mock.Issue("recover")})
+	var result []admin.ImportResult
+	check(t, json.Unmarshal(request(t, a, "POST", "/admin/api/accounts/import", cfg.AdminToken, string(importBody), 200), &result))
+	if len(result) != 1 || result[0].AccountID == "" {
+		t.Fatal("import failed")
+	}
+	id := result[0].AccountID
+	up.TokenURL = bad.URL
+	body, _ = json.Marshal(up)
+	request(t, a, "PUT", "/admin/api/upstream", cfg.AdminToken, string(body), 200)
+	request(t, a, "POST", "/admin/api/accounts/"+id+"/refresh", cfg.AdminToken, "", 502)
+	if snap, _ := a.pool.Get(id); snap.State != pool.NeedsLogin {
+		t.Fatalf("state = %s", snap.State)
+	}
+	up.TokenURL = mock.URL + "/token"
+	body, _ = json.Marshal(up)
+	request(t, a, "PUT", "/admin/api/upstream", cfg.AdminToken, string(body), 200)
+	request(t, a, "POST", "/admin/api/accounts/"+id+"/refresh", cfg.AdminToken, "", 200)
+	if snap, _ := a.pool.Get(id); snap.State != pool.Active {
+		t.Fatalf("state after refresh = %s", snap.State)
+	}
+	check(t, a.store.Close())
+	a = openApp(t, cfg)
+	if snap, _ := a.pool.Get(id); snap.State != pool.Active {
+		t.Fatalf("state after restart = %s", snap.State)
+	}
+}
+
+func TestEnablePreservesLoginFailureAcrossRestart(t *testing.T) {
+	mock := mockupstream.New()
+	defer mock.Close()
+	cfg := testConfig(t)
+	a, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	check(t, err)
+	up := config.DefaultUpstream()
+	up.TokenURL = mock.URL + "/token"
+	body, _ := json.Marshal(up)
+	request(t, a, "PUT", "/admin/api/upstream", cfg.AdminToken, string(body), 200)
+	importBody, _ := json.Marshal(map[string]string{"text": mock.Issue("login-failure")})
+	var result []admin.ImportResult
+	check(t, json.Unmarshal(request(t, a, "POST", "/admin/api/accounts/import", cfg.AdminToken, string(importBody), 200), &result))
+	id := result[0].AccountID
+	reason := "login required"
+	a.pool.MarkNeedsLogin(id, reason)
+	state := "needs_login"
+	check(t, a.store.PatchAccount(t.Context(), id, store.AccountPatch{State: &state, LastError: &reason}))
+	request(t, a, "POST", "/admin/api/accounts/"+id+"/disable", cfg.AdminToken, "", 200)
+	check(t, a.store.InsertAccount(t.Context(), store.AccountRow{ID: "damaged", Identity: "damaged", State: "disabled", Cred: []byte("invalid"), CredVersion: 1}))
+	check(t, a.store.Close())
+	a = openApp(t, cfg)
+	request(t, a, "POST", "/admin/api/accounts/"+id+"/enable", cfg.AdminToken, "", 200)
+	request(t, a, "POST", "/admin/api/accounts/damaged/disable", cfg.AdminToken, "", 200)
+	request(t, a, "POST", "/admin/api/accounts/damaged/enable", cfg.AdminToken, "", 200)
+	if snap, _ := a.pool.Get(id); snap.State != pool.NeedsLogin || snap.LastError != reason {
+		t.Fatalf("login state = %+v", snap)
+	}
+	if snap, _ := a.pool.Get("damaged"); snap.State != pool.NeedsLogin {
+		t.Fatalf("damaged state = %+v", snap)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if lease, err := a.pool.Acquire(ctx, "", nil); err == nil {
+		lease.Release(0)
+		t.Fatal("failed credentials were scheduled")
+	}
+}
+
+func TestLegacyDisabledRefreshFailureRetainsLoginRequirement(t *testing.T) {
+	mock := mockupstream.New()
+	defer mock.Close()
+	cfg := testConfig(t)
+	s, err := store.Open(cfg.DataDir)
+	check(t, err)
+	v, err := vault.New(make([]byte, 32))
+	check(t, err)
+	for _, id := range []string{"enable", "refresh"} {
+		check(t, s.InsertAccount(t.Context(), store.AccountRow{
+			ID: id, Identity: id, State: "disabled", LastError: "刷新令牌已失效",
+			Cred: refresh.SealCred(v, id, "access", mock.Issue(id)), CredVersion: 1,
+			AccessExp: time.Now().Add(time.Hour).Unix(),
+		}))
+	}
+	check(t, s.Close())
+	a := openApp(t, cfg)
+	up := config.DefaultUpstream()
+	up.TokenURL = mock.URL + "/token"
+	body, err := json.Marshal(up)
+	check(t, err)
+	request(t, a, "PUT", "/admin/api/upstream", cfg.AdminToken, string(body), 200)
+	request(t, a, "POST", "/admin/api/accounts/enable/enable", cfg.AdminToken, "", 200)
+	if snap, _ := a.pool.Get("enable"); snap.State != pool.NeedsLogin || snap.LastError != "刷新令牌已失效" {
+		t.Fatalf("legacy failure after enable = %s, %q", snap.State, snap.LastError)
+	}
+	request(t, a, "POST", "/admin/api/accounts/refresh/refresh", cfg.AdminToken, "", 200)
+	request(t, a, "POST", "/admin/api/accounts/refresh/enable", cfg.AdminToken, "", 200)
+	if snap, _ := a.pool.Get("refresh"); snap.State != pool.Active {
+		t.Fatalf("legacy failure after refresh and enable = %s", snap.State)
+	}
+}

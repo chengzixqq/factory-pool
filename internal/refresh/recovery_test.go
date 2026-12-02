@@ -291,7 +291,7 @@ func TestPendingDefersNonUrgentAccounts(t *testing.T) {
 
 func TestRefreshCounts(t *testing.T) {
 	withFixture(t, Options{}, func(t *testing.T, f *fixture) {
-		want := map[string]int64{"success": 0, "invalid_grant": 0, "uncertain": 0, "persist_failed": 0}
+		want := map[string]int64{"success": 0, "invalid_grant": 0, "uncertain": 0, "persist_failed": 0, "spill_failed": 0}
 		if !reflect.DeepEqual(f.r.Counts(), want) {
 			t.Fatal("missing zero result counters")
 		}

@@ -38,7 +38,7 @@ sudo cat -- "${data_dir:?未找到数据卷挂载}/admin.token"
 
 ## 接入账号
 
-1. 用管理员令牌登录管理台。首次导入前，在「上游配置」中设置 Factory 续期参数。`token_url` 默认为空，必须配置续期地址，否则导入会显示「续期验证失败」。
+1. 用管理员令牌登录管理台。首次导入前，先收集下方「上游参数」所列的实际值，在「上游配置」中设置续期参数。`token_url` 默认为空。拿到并配置这些参数之前，导入账号显示「续期验证失败」是预期行为。
 2. 在「账号」→「导入账号」中粘贴 Droid 登录后的刷新令牌，每行一条。也可以直接粘贴含 `refresh_token` 字段的整个 `auth.json` 对象，或由这类对象组成的 JSON 数组，单次最多 500 条。
 3. 逐行核对导入结果。**导入成功后，在原机器上退出 Droid 登录。该账号以后只归池子使用。**
 
@@ -61,23 +61,32 @@ Compose 将 `FP_BACKUP_DIR` 设为 `/backup`。服务默认每 15 分钟生成�
 
 **从数据卷取出 `master.key` 并与数据库备份分开保存。** 它是 32 字节的二进制文件，需按文件复制，不能当文本复制粘贴。恢复账号凭据时需要备份对应的原始密钥。备份失败时只记录 `database backup or retention failed` 日志，首次启动 15 分钟后应确认备份目录里已有快照文件。
 
-1. 在旧宿主机的原项目目录，用原 Compose 项目名停止旧实例，保留原数据卷。将 `<旧项目名>` 替换为实际值。
+1. 在旧宿主机查找项目名，然后在旧项目目录核对目标项目的容器。将 `<旧项目名>` 替换为 `docker compose ls` 显示的实际项目名。
 
    ```sh
-   docker compose -p '<旧项目名>' stop factory-pool
+   docker compose ls
+   docker compose -p '<旧项目名>' ps --all
    ```
 
-   Compose 配置了 `restart: unless-stopped`，旧宿主机恢复供电后可能自动拉起旧容器。旧宿主机不可达时，必须保证它重新联网前先在旧项目执行上述 `docker compose stop`，或者保持网络隔离，防止新旧实例同时续期、互相作废令牌。不要使用 `docker compose down -v`，它会删除数据卷。
-
-2. 按部署章节准备目标 `.env` 和备份目录，在目标仓库根目录执行以下命令。将 `factory-pool-restored` 改为未使用过的新项目名，将两个源文件路径替换为选定的数据库备份及对应原始密钥。先导出项目名，恢复全程在同一终端使用它，让创建容器、定位卷和启动都指向全新的 `fp-data` 卷，保留旧卷用于回滚。
+   确认目标容器后停止服务，并检查服务标签下没有任何运行中的容器。检查结果必须为空才能继续。
 
    ```sh
-   export COMPOSE_PROJECT_NAME='factory-pool-restored'
-   docker compose create --build
-   container_id="$(docker compose ps --all --quiet factory-pool)"
-   data_dir="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "${container_id:?未找到服务容器}")"
-   sudo install -m 0600 -o 65532 -g 65532 '<数据库备份文件>' "${data_dir:?未找到数据卷挂载}/pool.db"
-   sudo install -m 0600 -o 65532 -g 65532 '<原始 master.key 文件>' "${data_dir:?未找到数据卷挂载}/master.key"
+   docker compose -p '<旧项目名>' stop factory-pool && \
+   docker compose -p '<旧项目名>' ps --all && \
+   docker ps --filter label=com.docker.compose.service=factory-pool
+   ```
+
+   Compose 配置了 `restart: unless-stopped`，旧宿主机恢复供电后可能自动拉起旧容器。旧机不可达时，必须通过带外管理或本地操作先停容器再恢复网络，或始终保持隔离。不要使用 `docker compose down -v`，它会删除数据卷。
+
+2. 按部署章节准备目标 `.env` 和备份目录。将 `COMPOSE_PROJECT_NAME=factory-pool-restored` 写入目标 `.env`，项目名须为未使用过的新项目名，使后续终端也使用同一数据卷。若当前终端已设置 `COMPOSE_PROJECT_NAME`，先取消该环境变量以使用 `.env` 中的值。在目标仓库根目录执行以下命令，将两个源文件路径替换为选定的数据库备份及对应原始密钥。各步以 `&&` 连接，失败即停止。
+
+   ```sh
+   unset COMPOSE_PROJECT_NAME && \
+   docker compose create --build && \
+   container_id="$(docker compose ps --all --quiet factory-pool)" && \
+   data_dir="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}' "${container_id:?未找到服务容器}")" && \
+   sudo install -m 0600 -o 65532 -g 65532 '<数据库备份文件>' "${data_dir:?未找到数据卷挂载}/pool.db" && \
+   sudo install -m 0600 -o 65532 -g 65532 '<原始 master.key 文件>' "${data_dir:?未找到数据卷挂载}/master.key" && \
    docker compose up -d
    ```
 
@@ -91,10 +100,25 @@ Compose 将 `FP_BACKUP_DIR` 设为 `/backup`。服务默认每 15 分钟生成�
 
 ## 运维
 
+`FP_REFRESH_RATE` 控制每秒续期请求数，默认 `5`。`FP_REFRESH_LEAD` 控制提前续期时间，默认 `30m`。在 `.env` 中调整后重新创建容器。容量规划须满足 **账号数 / 续期速率 < 提前量**，时间单位统一为秒，并为上游延迟、失败重试和并发限制留出余量。
+
+- 500 个账号按默认 5 次/秒计算约需 100 秒，小于 30 分钟（1800 秒）。
+- 10000 个账号按默认 5 次/秒计算约需 2000 秒，超过 1800 秒。按 10 次/秒计算约需 1000 秒，小于 1800 秒，实际速率须符合上游限制。
+
 `stop_grace_period: 100s` 覆盖默认 `FP_SHUTDOWN_GRACE=30s` 的 HTTP 请求排空，以及之后在途续期最多 30 秒和最终落库最多 30 秒，并留出余量。脱离请求取消的在途导入也需要完成续期和落库。Compose 使用 `restart: unless-stopped`。
 
 流式请求在默认 30 秒排空期限内仍未结束时，HTTP `Shutdown` 会超时，日志包含 `context deadline exceeded`，进程以状态码 1 退出。关闭时若日志报告 `async writes during close`，丢弃关闭期的异步写也可能导致非零退出。这些都是已知的关闭行为。
 
 ## 上游参数
 
-「上游配置」的字段和参数说明见 [docs/upstream.md](docs/upstream.md)。
+`docs/upstream.md` 由 Task 15 产出，目前尚未提供。接入前需向上游收集实际参数及模型 ID，再在管理台配置，不要猜测值。
+
+- `token_url` 是刷新令牌续期的地址。
+- `client_id` 是续期请求所需的客户端标识，按上游要求填写。
+- `token_format` 是续期请求格式，支持 `json` 或 `form`。
+- `static_headers` 是转发消息请求时附加的固定请求头。
+- `system_prefix` 是转发消息时插入系统提示词开头的内容。
+- `messages_url` 是消息请求的上游地址。
+- `models_url` 是导入账号时验证访问令牌的模型列表地址。
+- `beta_allowlist` 是允许转发的 `anthropic-beta` 项目。
+- 实际可用的 Claude 模型 ID 用于管理台的模型映射，将客户端别名映射到上游模型。

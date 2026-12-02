@@ -520,3 +520,38 @@ func TestAuditDoesNotContainImportedOrMemberSecrets(t *testing.T) {
 
 // Guard the exact dependency signature used by the next wiring task.
 var _ func(context.Context, string) []ImportResult = (&API{}).Import
+
+func TestUpstreamValidationReportsFieldWithoutEchoingInput(t *testing.T) {
+	f := newFixture(t, false)
+	w := f.request("PUT", "/admin/api/upstream", `{"token_url":"secret-token-value"}`)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "token_url") || !strings.Contains(w.Body.String(), "absolute HTTP or HTTPS URL") || strings.Contains(w.Body.String(), "secret-token-value") {
+		t.Fatalf("unsafe or unhelpful validation response = %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestManualRefreshReportsMissingLocalCredential(t *testing.T) {
+	f := newFixture(t, false)
+	f.p.Upsert(pool.AccountInit{ID: "damaged", State: pool.NeedsLogin, LastError: "凭据无法解密"})
+	w := f.request("POST", "/admin/api/accounts/damaged/refresh", "")
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "本地") {
+		t.Fatalf("missing credential response = %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestRefreshWhileDisabledRepairsRefreshLoginBeforeEnable(t *testing.T) {
+	f := newFixture(t, false)
+	id := importOne(t, f, "disabled-refresh")
+	reason, state := "刷新令牌已失效", "needs_login"
+	f.p.MarkNeedsLogin(id, reason)
+	if err := f.s.PatchAccount(t.Context(), id, store.AccountPatch{State: &state, LastError: &reason}); err != nil {
+		t.Fatal(err)
+	}
+	decode[map[string]any](t, f.request("POST", "/admin/api/accounts/"+id+"/disable", ""), 200)
+	decode[map[string]any](t, f.request("POST", "/admin/api/accounts/"+id+"/refresh", ""), 200)
+	decode[map[string]any](t, f.request("POST", "/admin/api/accounts/"+id+"/enable", ""), 200)
+	snap, _ := f.p.Get(id)
+	row, err := f.s.LoadAccount(t.Context(), id)
+	if err != nil || snap.State != pool.Active || row.State != "active" {
+		t.Fatalf("refresh did not repair disabled account: %+v %s %v", snap, row.State, err)
+	}
+}

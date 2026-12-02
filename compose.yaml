@@ -9,6 +9,8 @@ services:
     environment:
       FP_BACKUP_DIR: /backup
       FP_ADMIN_TOKEN: "${FP_ADMIN_TOKEN:-}"
+      FP_REFRESH_RATE: "${FP_REFRESH_RATE:-5}"
+      FP_REFRESH_LEAD: "${FP_REFRESH_LEAD:-30m}"
     restart: unless-stopped
     stop_grace_period: 100s
 

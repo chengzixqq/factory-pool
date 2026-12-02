@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"context"
 	"math"
 	"slices"
 	"sort"
@@ -40,6 +41,7 @@ type AccountInit struct {
 	AccessExp, RefreshedAt, CooldownUntil time.Time
 	CredVersion                           int64
 	LastError                             string
+	DisabledNeedsLogin                    bool
 }
 
 type Snapshot struct {
@@ -48,6 +50,7 @@ type Snapshot struct {
 	Inflight, Cap                         int
 	AccessExp, CooldownUntil, RefreshedAt time.Time
 	RecentTokens                          float64
+	DisabledNeedsLogin                    bool
 }
 
 type account struct {
@@ -71,6 +74,7 @@ func (a *account) snapshot(now time.Time) Snapshot {
 		ID: a.ID, Name: a.Name, Identity: a.Identity, LastError: a.LastError,
 		State: a.State, Inflight: a.inflight, Cap: a.Cap, AccessExp: a.AccessExp,
 		CooldownUntil: a.CooldownUntil, RefreshedAt: a.RefreshedAt, RecentTokens: a.usageAt(now),
+		DisabledNeedsLogin: a.DisabledNeedsLogin || a.AccessToken == "",
 	}
 }
 
@@ -154,8 +158,19 @@ func (p *Pool) SetDisabled(id string, b bool) {
 	p.mu.Lock()
 	if a := p.accounts[id]; a != nil {
 		if b && a.State != Disabled {
+			a.DisabledNeedsLogin = a.State == NeedsLogin || a.AccessToken == ""
 			p.setState(a, Disabled, time.Time{}, a.LastError, now)
 		} else if !b && a.State == Disabled {
+			if a.DisabledNeedsLogin || a.AccessToken == "" {
+				reason := a.LastError
+				if reason == "" {
+					reason = "凭据不可用"
+				}
+				a.DisabledNeedsLogin = false
+				p.setState(a, NeedsLogin, time.Time{}, reason, now)
+				p.mu.Unlock()
+				return
+			}
 			p.setState(a, Active, time.Time{}, "", now)
 			if a.stale {
 				refreshes = append(refreshes, a.ID)
@@ -317,11 +332,71 @@ func (p *Pool) stateChanged(a *account, now time.Time) {
 func (p *Pool) publishChanges() {
 	p.mu.Lock()
 	for e := p.changes.Front(); e != nil; e = p.changes.Front() {
-		s := e.Value.(Snapshot)
+		value := e.Value
 		p.mu.Unlock()
-		p.opts.OnStateChange(s)
+		switch item := value.(type) {
+		case Snapshot:
+			p.opts.OnStateChange(item)
+		case chan struct{}:
+			close(item)
+		}
 		p.mu.Lock()
 		p.changes.Remove(e)
 	}
 	p.mu.Unlock()
+}
+
+// RestoreRefreshLogin clears a refresh-origin login requirement only for the
+// credential generation that was successfully persisted.
+func (p *Pool) RestoreRefreshLogin(id string, version int64) bool {
+	now := p.opts.Now()
+	var refreshes []string
+	p.mu.Lock()
+	a := p.accounts[id]
+	if a == nil || a.CredVersion != version || !a.snapshot(now).RefreshLoginRequired() {
+		p.mu.Unlock()
+		return false
+	}
+	state := Active
+	if a.State == Disabled {
+		state = Disabled
+		a.DisabledNeedsLogin = false
+	}
+	p.setState(a, state, time.Time{}, "", now)
+	p.offer(a, now, &refreshes)
+	p.mu.Unlock()
+	p.notifyRefresh(refreshes)
+	return true
+}
+
+// RefreshLoginRequired identifies only the refresher's persisted login reasons.
+func (s Snapshot) RefreshLoginRequired() bool {
+	return (s.State == NeedsLogin || (s.State == Disabled && s.DisabledNeedsLogin)) &&
+		(s.LastError == "刷新令牌已失效" || s.LastError == "续期结果不确定，令牌已失效，请重新登录")
+}
+
+// StoredState retains a disabled account's prior login requirement.
+func (s Snapshot) StoredState() string {
+	if s.State == Disabled && s.DisabledNeedsLogin {
+		return "disabled_needs_login"
+	}
+	return s.State.String()
+}
+
+// WaitStateChanges waits until previously queued state notifications have been delivered.
+func (p *Pool) WaitStateChanges(ctx context.Context) error {
+	p.mu.Lock()
+	if p.changes.Len() == 0 {
+		p.mu.Unlock()
+		return nil
+	}
+	done := make(chan struct{})
+	p.changes.PushBack(done)
+	p.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

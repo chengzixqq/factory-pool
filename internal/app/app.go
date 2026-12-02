@@ -117,7 +117,7 @@ func New(cfg config.Config, log *slog.Logger) (_ *App, err error) {
 			if !snap.CooldownUntil.IsZero() {
 				until = snap.CooldownUntil.Unix()
 			}
-			s.SetAccountStateAsync(snap.ID, snap.State.String(), snap.LastError, until)
+			s.SetAccountStateAsync(snap.ID, snap.StoredState(), snap.LastError, until)
 		},
 	})
 	refreshable := make([]bool, len(accounts))
@@ -245,15 +245,21 @@ func (a *App) loadAccount(v *vault.Vault, row store.AccountRow) bool {
 		state = pool.Cooling
 	case "needs_login":
 		state = pool.NeedsLogin
+	case "disabled_needs_login":
+		state = pool.Disabled
 	}
 	access, token, err := refresh.OpenCred(v, row.ID, row.Cred)
 	if err != nil {
 		state, row.LastError = pool.NeedsLogin, "凭据无法解密"
 	}
+	legacyLogin := row.State == "disabled" && (pool.Snapshot{State: pool.NeedsLogin, LastError: row.LastError}).RefreshLoginRequired()
+	if row.State == "disabled" && (row.LastError == "upstream 401" || row.LastError == "upstream 403" || row.LastError == "账号已移出续期队列") {
+		legacyLogin = true
+	}
 	a.pool.Upsert(pool.AccountInit{
 		ID: row.ID, Name: row.Name, Identity: row.Identity, Cap: row.Concurrency, State: state,
 		AccessToken: access, RefreshToken: token, CredVersion: row.CredVersion, AccessExp: fromUnix(row.AccessExp),
-		LastError: row.LastError, RefreshedAt: fromUnix(row.RefreshedAt), CooldownUntil: fromUnix(row.CooldownUntil),
+		LastError: row.LastError, DisabledNeedsLogin: row.State == "disabled_needs_login" || legacyLogin || err != nil, RefreshedAt: fromUnix(row.RefreshedAt), CooldownUntil: fromUnix(row.CooldownUntil),
 	})
 	return err == nil
 }

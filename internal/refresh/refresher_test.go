@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptrace"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,9 +26,10 @@ import (
 )
 
 type fakeStore struct {
-	mu         sync.Mutex
-	rows       map[string]store.AccountRow
-	beforeSave func(context.Context, store.AccountRow) error
+	mu          sync.Mutex
+	rows        map[string]store.AccountRow
+	beforeSave  func(context.Context, store.AccountRow) error
+	beforePatch func(store.AccountPatch)
 }
 
 func (s *fakeStore) SaveCred(ctx context.Context, id string, blob []byte, version, exp, at int64) error {
@@ -76,6 +79,9 @@ func (s *fakeStore) LoadAccounts(ctx context.Context) ([]store.AccountRow, error
 }
 
 func (s *fakeStore) PatchAccount(ctx context.Context, id string, patch store.AccountPatch) error {
+	if s.beforePatch != nil {
+		s.beforePatch(patch)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	row, ok := s.rows[id]
@@ -85,6 +91,27 @@ func (s *fakeStore) PatchAccount(ctx context.Context, id string, patch store.Acc
 	row.State, row.LastError = *patch.State, *patch.LastError
 	s.rows[id] = row
 	return ctx.Err()
+}
+
+func (s *fakeStore) RestoreRefreshLogin(ctx context.Context, id string, version int64, expectedState, expectedReason, newState string) (bool, error) {
+	if s.beforePatch != nil {
+		s.beforePatch(store.AccountPatch{State: &newState})
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	row, ok := s.rows[id]
+	if !ok {
+		return false, store.ErrNotFound
+	}
+	if row.CredVersion != version || row.State != expectedState || row.LastError != expectedReason {
+		return false, nil
+	}
+	row.State, row.LastError = newState, ""
+	s.rows[id] = row
+	return true, nil
 }
 
 type logBuffer struct {
@@ -831,6 +858,131 @@ func TestPendingGuardKeepsWinnerThroughAnotherWriteFailure(t *testing.T) {
 		a, rt, err := OpenCred(f.v, "u1", rows[0].Cred)
 		if err != nil || a != "winner access" || rt != "winner refresh" || rows[0].CredVersion != 3 || f.r.Unpersisted() != 0 || f.m.RefreshCount("u1") != 1 {
 			t.Fatal("winner failed durable recovery")
+		}
+	})
+}
+
+func TestUrgentRotationBlockedWhenSpillAndSaveFail(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	withFixture(t, Options{DataDir: file}, func(t *testing.T, f *fixture) {
+		f.add("u1", time.Now().Add(-time.Hour))
+		f.add("u2", time.Now().Add(-time.Hour))
+		f.r.Urgent("u1")
+		f.r.Urgent("u2")
+		f.s.beforeSave = func(context.Context, store.AccountRow) error { return errors.New("disk failed") }
+		_ = f.r.RefreshNow(t.Context(), "u1")
+		_ = f.r.RefreshNow(t.Context(), "u2")
+		if f.m.RefreshCount("u1") != 1 || f.m.RefreshCount("u2") != 0 {
+			t.Fatalf("refresh counts = %d, %d", f.m.RefreshCount("u1"), f.m.RefreshCount("u2"))
+		}
+		if f.r.Counts()["spill_failed"] == 0 {
+			t.Fatal("spill failure not counted")
+		}
+	})
+}
+
+func TestUrgentRotationBlockedWhileUnspilledSaveInProgress(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(file, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	withFixture(t, Options{DataDir: file}, func(t *testing.T, f *fixture) {
+		f.add("u1", time.Now().Add(-time.Hour))
+		f.add("u2", time.Now().Add(-time.Hour))
+		f.r.Urgent("u1")
+		f.r.Urgent("u2")
+		saving, release := make(chan struct{}), make(chan struct{})
+		f.s.beforeSave = func(_ context.Context, row store.AccountRow) error {
+			if row.ID == "u1" {
+				close(saving)
+				<-release
+			}
+			return errors.New("disk failed")
+		}
+		first := make(chan error, 1)
+		go func() { first <- f.r.RefreshNow(t.Context(), "u1") }()
+		<-saving
+		_ = f.r.RefreshNow(t.Context(), "u2")
+		count := f.m.RefreshCount("u2")
+		close(release)
+		<-first
+		if count != 0 {
+			t.Fatalf("second urgent refresh reached upstream %d times", count)
+		}
+	})
+}
+
+func TestRefreshRecoveryDoesNotOverwriteConcurrentDisable(t *testing.T) {
+	withFixture(t, Options{}, func(t *testing.T, f *fixture) {
+		f.add("u1", time.Now().Add(time.Hour))
+		f.r.markLogin("u1", "刷新令牌已失效")
+		started, release := make(chan struct{}), make(chan struct{})
+		f.s.beforePatch = func(patch store.AccountPatch) {
+			if patch.State != nil && *patch.State == "active" {
+				close(started)
+				<-release
+			}
+		}
+		done := make(chan error, 1)
+		go func() { done <- f.r.RefreshNow(t.Context(), "u1") }()
+		<-started
+		f.p.SetDisabled("u1", true)
+		state, reason := "disabled_needs_login", "刷新令牌已失效"
+		if err := f.s.PatchAccount(t.Context(), "u1", store.AccountPatch{State: &state, LastError: &reason}); err != nil {
+			t.Fatal(err)
+		}
+		close(release)
+		<-done
+		row, err := f.s.LoadAccount(t.Context(), "u1")
+		snap, _ := f.p.Get("u1")
+		if err != nil || row.State != snap.StoredState() {
+			t.Fatalf("concurrent disable lost: stored=%s pool=%s", row.State, snap.StoredState())
+		}
+	})
+}
+
+func TestRefreshRecoveryWaitsForPriorStateNotification(t *testing.T) {
+	withFixture(t, Options{}, func(t *testing.T, f *fixture) {
+		oldStarted, allowOld, oldWritten, allowActive := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		defer close(allowActive)
+		f.p = pool.New(pool.Options{Now: time.Now, OnStateChange: func(s pool.Snapshot) {
+			if s.State == pool.NeedsLogin {
+				close(oldStarted)
+				<-allowOld
+				state, reason := s.StoredState(), s.LastError
+				_ = f.s.PatchAccount(context.Background(), s.ID, store.AccountPatch{State: &state, LastError: &reason})
+				close(oldWritten)
+			} else if s.State == pool.Active {
+				<-allowActive
+			}
+		}})
+		f.r.p = f.p
+		f.add("u1", time.Now().Add(time.Hour))
+		f.r.markLogin("u1", "刷新令牌已失效")
+		<-oldStarted
+		done := make(chan error, 1)
+		go func() { done <- f.r.RefreshNow(t.Context(), "u1") }()
+		var result error
+		finished := false
+		select {
+		case result = <-done:
+			finished = true
+		case <-time.After(100 * time.Millisecond):
+		}
+		close(allowOld)
+		<-oldWritten
+		if !finished {
+			result = <-done
+		}
+		if result != nil {
+			t.Fatalf("refresh failed: %v", result)
+		}
+		row, err := f.s.LoadAccount(t.Context(), "u1")
+		if err != nil || row.State != "active" {
+			t.Fatalf("prior notification overwrote recovered state: %s %v", row.State, err)
 		}
 	})
 }

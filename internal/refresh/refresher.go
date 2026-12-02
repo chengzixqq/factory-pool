@@ -27,6 +27,10 @@ type stateWriter interface {
 	PatchAccount(context.Context, string, store.AccountPatch) error
 }
 
+type loginStateWriter interface {
+	RestoreRefreshLogin(context.Context, string, int64, string, string, string) (bool, error)
+}
+
 type Options struct {
 	DataDir     string
 	Concurrency int
@@ -99,6 +103,7 @@ type Refresher struct {
 	queue           deadlines
 	entries         map[string]*entry
 	pending         map[*entry]*write
+	unspilled       map[*entry]bool
 	counts          map[string]int64
 	paused, stopped bool
 	stop            chan struct{}
@@ -125,14 +130,15 @@ func New(o *OAuth, p *pool.Pool, s CredStore, v *vault.Vault, opt Options) *Refr
 	capacity := float64(opt.Concurrency)
 	return &Refresher{
 		o: o, p: p, s: s, v: v, opt: opt, paused: opt.Paused,
-		limiter: tokenBucket{rate: opt.Rate, capacity: capacity, tokens: capacity, last: opt.Now(), now: opt.Now},
-		slots:   make(chan struct{}, opt.Concurrency),
-		rng:     rand.New(rand.NewSource(opt.Seed)),
-		entries: make(map[string]*entry),
-		pending: make(map[*entry]*write),
-		counts:  map[string]int64{"success": 0, "invalid_grant": 0, "uncertain": 0, "persist_failed": 0},
-		wake:    make(chan struct{}, 1),
-		stop:    make(chan struct{}),
+		limiter:   tokenBucket{rate: opt.Rate, capacity: capacity, tokens: capacity, last: opt.Now(), now: opt.Now},
+		slots:     make(chan struct{}, opt.Concurrency),
+		rng:       rand.New(rand.NewSource(opt.Seed)),
+		entries:   make(map[string]*entry),
+		pending:   make(map[*entry]*write),
+		unspilled: make(map[*entry]bool),
+		counts:    map[string]int64{"success": 0, "invalid_grant": 0, "uncertain": 0, "persist_failed": 0, "spill_failed": 0},
+		wake:      make(chan struct{}, 1),
+		stop:      make(chan struct{}),
 	}
 }
 
@@ -389,7 +395,7 @@ type rotation struct {
 }
 
 var errStopped = errors.New("refresher stopped")
-var errNoRefreshToken = errors.New("refresh token unavailable")
+var ErrNoRefreshToken = errors.New("refresh token unavailable")
 
 // Recheck after a rate wait because shutdown or another account's persistence
 // failure can occur while this flight is queued.
@@ -399,7 +405,7 @@ func (r *Refresher) rotationBlocked(e *entry) error {
 	if r.stopped {
 		return errStopped
 	}
-	if r.pending[e] != nil || (len(r.pending) > 0 && !e.urgent) {
+	if r.pending[e] != nil || len(r.unspilled) > 0 || (len(r.pending) > 0 && !e.urgent) {
 		return errors.New("credential persistence pending")
 	}
 	return nil
@@ -428,7 +434,7 @@ func (r *Refresher) rotate(e *entry) rotation {
 		return result
 	}
 	if old == "" {
-		result.err = errNoRefreshToken
+		result.err = ErrNoRefreshToken
 		return result
 	}
 	ts, err := r.request(e, old)
@@ -471,12 +477,22 @@ func (r *Refresher) rotate(e *entry) rotation {
 
 // saveVerified reconciles a guard rejection with the durable winner. It also
 // handles a retry of an earlier write whose commit outcome was unknown.
-func (r *Refresher) saveVerified(ctx context.Context, id string, w *write) (*write, error) {
+func (r *Refresher) saveVerified(ctx context.Context, e *entry, w *write) (*write, error) {
+	id := e.id
 	for {
 		// Reconciliation may replace the generation just before ctx expires.
 		// Preserve that winner on disk before returning it to pending.
-		if err := r.spill(id, w); err != nil {
-			r.opt.Log.Error("could not spill sealed credentials", "account_id", id)
+		spillErr := r.spill(id, w)
+		r.mu.Lock()
+		if spillErr != nil {
+			r.unspilled[e] = true
+			r.counts["spill_failed"]++
+		} else {
+			delete(r.unspilled, e)
+		}
+		r.mu.Unlock()
+		if spillErr != nil {
+			r.opt.Log.Error("could not spill sealed credentials", "account_id", id, "error", spillErr)
 		}
 		if err := ctx.Err(); err != nil {
 			return w, err
@@ -519,13 +535,14 @@ func (r *Refresher) saveVerified(ctx context.Context, id string, w *write) (*wri
 
 // persist runs with e.writeMu held. Only a verified write clears pending.
 func (r *Refresher) persist(ctx context.Context, e *entry, w *write) (time.Time, error) {
-	saved, err := r.saveVerified(ctx, e.id, w)
+	saved, err := r.saveVerified(ctx, e, w)
 	if errors.Is(err, store.ErrNotFound) {
 		if err := r.removeSpill(e.id); err != nil {
 			r.opt.Log.Error("could not remove deleted account spill", "account_id", e.id)
 		}
 		r.mu.Lock()
 		delete(r.pending, e)
+		delete(r.unspilled, e)
 		r.mu.Unlock()
 		return time.Time{}, store.ErrNotFound
 	}
@@ -546,11 +563,38 @@ func (r *Refresher) persist(ctx context.Context, e *entry, w *write) (time.Time,
 		r.counts["persist_failed"]++
 	} else {
 		delete(r.pending, e)
+		delete(r.unspilled, e)
 		r.counts["success"]++
 	}
 	r.mu.Unlock()
 	if !r.p.UpdateToken(e.id, a, rt, saved.exp, saved.version) {
 		return time.Time{}, store.ErrNotFound
+	}
+	if err == nil {
+		snap, ok := r.p.Get(e.id)
+		if ok && snap.RefreshLoginRequired() {
+			if waitErr := r.p.WaitStateChanges(ctx); waitErr != nil {
+				return time.Time{}, waitErr
+			}
+			snap, ok = r.p.Get(e.id)
+			if ok && snap.RefreshLoginRequired() {
+				state := pool.Active.String()
+				if snap.State == pool.Disabled {
+					state = pool.Disabled.String()
+				}
+				writer, ok := r.s.(loginStateWriter)
+				if !ok {
+					return time.Time{}, errors.New("login state persistence unavailable")
+				}
+				changed, patchErr := writer.RestoreRefreshLogin(ctx, e.id, saved.version, snap.StoredState(), snap.LastError, state)
+				if patchErr != nil {
+					return time.Time{}, errors.New("login state persistence failed")
+				}
+				if changed {
+					r.p.RestoreRefreshLogin(e.id, saved.version)
+				}
+			}
+		}
 	}
 	snap, ok := r.p.Get(e.id)
 	if !ok {
