@@ -389,6 +389,7 @@ type rotation struct {
 }
 
 var errStopped = errors.New("refresher stopped")
+var errNoRefreshToken = errors.New("refresh token unavailable")
 
 // Recheck after a rate wait because shutdown or another account's persistence
 // failure can occur while this flight is queued.
@@ -424,6 +425,10 @@ func (r *Refresher) rotate(e *entry) rotation {
 	result := rotation{version: version}
 	if !ok {
 		result.err = store.ErrNotFound
+		return result
+	}
+	if old == "" {
+		result.err = errNoRefreshToken
 		return result
 	}
 	ts, err := r.request(e, old)

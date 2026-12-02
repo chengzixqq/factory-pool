@@ -246,6 +246,34 @@ func TestInvalidGrantMarksNeedsLogin(t *testing.T) {
 	})
 }
 
+func TestRefreshNowSkipsEmptyRefreshTokenWithoutOverwritingLoginReason(t *testing.T) {
+	withFixture(t, Options{}, func(t *testing.T, f *fixture) {
+		const id = "damaged"
+		const reason = "凭据无法解密"
+		expired := time.Now().Add(-time.Hour)
+		f.p.Upsert(pool.AccountInit{
+			ID: id, Identity: id, State: pool.NeedsLogin,
+			AccessToken: "expired access", AccessExp: expired, LastError: reason,
+		})
+		f.s.mu.Lock()
+		f.s.rows[id] = store.AccountRow{ID: id, Identity: id, State: "needs_login", LastError: reason, AccessExp: expired.Unix()}
+		f.s.mu.Unlock()
+
+		_ = f.r.RefreshNow(t.Context(), id)
+		if len(f.m.Requests()) != 0 {
+			t.Fatal("empty refresh token was sent to the upstream")
+		}
+		snap, ok := f.p.Get(id)
+		if !ok || snap.LastError != reason {
+			t.Fatalf("pool last error = %q, want %q", snap.LastError, reason)
+		}
+		row, err := f.s.LoadAccount(t.Context(), id)
+		if err != nil || row.LastError != reason {
+			t.Fatalf("stored last error = %q, want %q", row.LastError, reason)
+		}
+	})
+}
+
 func TestUncertainRotatedThenGrantFails(t *testing.T) {
 	withFixture(t, Options{}, func(t *testing.T, f *fixture) {
 		f.add("u1", time.Now().Add(time.Hour))
