@@ -61,14 +61,15 @@ type Server struct {
 	mu     sync.Mutex
 	ttl    time.Duration
 
-	refresh  map[string]string
-	consumed map[string]string
-	access   map[string]accessGrant
-	devices  map[string]deviceGrant
-	scripts  map[string]Behavior
-	drops    map[string]int
-	counts   map[string]int
-	requests []Recorded
+	refresh       map[string]string
+	consumed      map[string]string
+	access        map[string]accessGrant
+	devices       map[string]deviceGrant
+	scripts       map[string]Behavior
+	drops         map[string]int
+	counts        map[string]int
+	requests      []Recorded
+	discardBodies bool
 }
 
 func New() *Server {
@@ -108,6 +109,14 @@ func (s *Server) SetTokenTTL(d time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ttl = d
+}
+
+// SetDiscardRequestBodies omits bodies from future Recorded entries.
+// Request handling and the rest of each entry are unaffected.
+func (s *Server) SetDiscardRequestBodies(discard bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.discardBodies = discard
 }
 
 func (s *Server) Script(identity string, b Behavior) {
@@ -160,8 +169,12 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	identity, authorized := s.authorize(r.Header.Get("Authorization"))
 	s.mu.Lock()
 	index := len(s.requests)
+	recordedBody := body
+	if s.discardBodies {
+		recordedBody = nil
+	}
 	s.requests = append(s.requests, Recorded{
-		Path: r.URL.Path, Header: r.Header.Clone(), Body: body, Identity: identity,
+		Path: r.URL.Path, Header: r.Header.Clone(), Body: recordedBody, Identity: identity,
 	})
 	s.mu.Unlock()
 	canceled := false

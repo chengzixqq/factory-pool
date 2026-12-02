@@ -38,9 +38,14 @@ import (
 	"factorypool/internal/proxy"
 )
 
+const bodyPrefix = `{"model":"mock-model","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"Hello`
+const bodySuffix = `"}]}`
+const defaultBodyBytes = len(bodyPrefix) + len(bodySuffix)
+
 type options struct {
 	scenario              string
 	accounts, concurrency int
+	bodyBytes             int
 	duration, stream      time.Duration
 }
 
@@ -53,6 +58,7 @@ type result struct {
 	PeakRSSMB          float64 `json:"peak_rss_mb"`
 	NeedsLogin         int     `json:"needs_login"`
 	RefreshBacklogPeak int     `json:"refresh_backlog_peak"`
+	pass               bool
 }
 
 type management struct {
@@ -94,21 +100,27 @@ func (m management) call(ctx context.Context, method, path string, input, output
 func parseOptions() (options, error) {
 	var o options
 	var streamMS int64
-	flag.StringVar(&o.scenario, "scenario", "current", "current|saturate|storm|headroom|expiry")
+	flag.StringVar(&o.scenario, "scenario", "current", "current|saturate|storm|storm-reprobe|headroom|expiry|restart")
 	flag.IntVar(&o.accounts, "accounts", 0, "account count (scenario default)")
 	flag.IntVar(&o.concurrency, "concurrency", 0, "concurrent clients (scenario default)")
 	flag.DurationVar(&o.duration, "duration", 0, "request admission duration (scenario default)")
-	flag.Int64Var(&streamMS, "stream-ms", 2000, "total mock stream duration in milliseconds")
+	flag.Int64Var(&streamMS, "stream-ms", 0, "total mock stream duration in milliseconds (2000, or 100 for storm-reprobe)")
+	flag.IntVar(&o.bodyBytes, "body-bytes", defaultBodyBytes, "total JSON request size in bytes, padding the user message")
 	flag.Parse()
 	accounts, concurrency, duration := 300, 150, time.Minute
+	defaultStreamMS := int64(2000)
 	switch o.scenario {
 	case "current", "storm":
+	case "storm-reprobe":
+		duration, defaultStreamMS = 3*time.Second, 100
 	case "saturate":
 		accounts = 50
 	case "headroom":
 		accounts, concurrency, duration = 10000, 500, 2*time.Minute
 	case "expiry":
 		accounts, concurrency, duration = 10000, 150, 5*time.Minute
+	case "restart":
+		accounts, concurrency, duration = 10000, 500, 65*time.Second
 	default:
 		return o, errors.New("unknown scenario")
 	}
@@ -121,13 +133,22 @@ func parseOptions() (options, error) {
 			concurrency = o.concurrency
 		case "duration":
 			duration = o.duration
+		case "stream-ms":
+			defaultStreamMS = streamMS
 		}
 	})
+	streamMS = defaultStreamMS
 	o.accounts, o.concurrency, o.duration = accounts, concurrency, duration
 	if flag.NArg() != 0 || accounts <= 0 || concurrency <= 0 || duration <= 0 || streamMS <= 0 || streamMS > math.MaxInt64/int64(time.Millisecond) {
 		return o, errors.New("accounts, concurrency, duration and stream-ms must be positive, with no positional arguments")
 	}
 	o.stream = time.Duration(streamMS) * time.Millisecond
+	if o.scenario == "storm-reprobe" && (o.stream >= reprobeDelay || o.duration >= reprobeDelay-o.stream) {
+		return o, errors.New("storm-reprobe admission window plus stream must be shorter than its 5s cooldown")
+	}
+	if o.bodyBytes < defaultBodyBytes {
+		return o, fmt.Errorf("body-bytes must be at least %d", defaultBodyBytes)
+	}
 	return o, nil
 }
 
@@ -147,6 +168,9 @@ func main() {
 	if err := json.NewEncoder(os.Stdout).Encode(r); err != nil {
 		os.Exit(1)
 	}
+	if !r.pass {
+		os.Exit(1)
+	}
 }
 
 func run(ctx context.Context, o options) (_ result, runErr error) {
@@ -158,16 +182,21 @@ func run(ctx context.Context, o options) (_ result, runErr error) {
 	defer func() { runErr = errors.Join(runErr, os.RemoveAll(dir)) }()
 	mock := mockupstream.New()
 	defer mock.Close()
-	if o.scenario == "expiry" {
+	mock.SetDiscardRequestBodies(o.bodyBytes != defaultBodyBytes)
+	measureRefresh := o.scenario == "expiry" || o.scenario == "restart"
+	if measureRefresh {
 		mock.SetTokenTTL(3 * time.Minute)
 	}
 	// Ignore deployment configuration, including all real credentials and URLs.
 	cfg, err := config.Load(func(name string) string {
-		if o.scenario == "expiry" {
+		if measureRefresh {
 			switch name {
 			case "FP_REFRESH_RATE":
 				if value := os.Getenv(name); value != "" {
 					return value
+				}
+				if o.scenario == "restart" {
+					return "300"
 				}
 				return "100"
 			case "FP_REFRESH_LEAD":
@@ -183,35 +212,18 @@ func run(ctx context.Context, o options) (_ result, runErr error) {
 		return r, err
 	}
 	cfg.DataDir, cfg.Listen, cfg.AdminToken = dir, "127.0.0.1:0", rand.Text()
+	if int64(o.bodyBytes) > cfg.BodyLimit {
+		return r, fmt.Errorf("body-bytes exceeds gateway limit %d", cfg.BodyLimit)
+	}
 	if o.scenario == "saturate" {
 		cfg.QueueWait = 100 * time.Millisecond
 	}
-	a, err := app.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var panics atomic.Int64
+	base, shutdown, err := startGateway(cfg, &panics)
 	if err != nil {
 		return r, err
 	}
-	workers, stop := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- a.Run(workers) }()
-	defer func() {
-		stop()
-		runErr = errors.Join(runErr, <-done)
-	}()
-	// App.Run owns the workers and store. A second loopback listener exposes
-	// the same Handler because Run does not publish its ephemeral address.
-	var panics atomic.Int64
-	gateway := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		defer func() {
-			if recover() != nil {
-				panics.Add(1)
-				http.Error(w, "handler panic", http.StatusInternalServerError)
-			}
-		}()
-		a.Handler().ServeHTTP(w, req)
-	}))
-	gateway.Config.ErrorLog = log.New(io.Discard, "", 0)
-	gateway.Start()
-	defer gateway.Close()
+	defer func() { runErr = errors.Join(runErr, shutdown()) }()
 	transport := &http.Transport{
 		Proxy: nil, MaxIdleConns: o.concurrency + 8, MaxIdleConnsPerHost: o.concurrency + 8,
 		IdleConnTimeout: time.Minute,
@@ -219,7 +231,7 @@ func run(ctx context.Context, o options) (_ result, runErr error) {
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: o.stream + cfg.QueueWait + 30*time.Second}
-	m := management{client: client, base: gateway.URL, token: cfg.AdminToken}
+	m := management{client: client, base: base, token: cfg.AdminToken}
 	up := config.DefaultUpstream()
 	up.MessagesURL, up.TokenURL, up.ModelsURL = mock.URL+"/v1/messages", mock.URL+"/token", mock.URL+"/models"
 	up.CountTokensURL, up.DeviceAuthURL = mock.URL+"/v1/messages/count_tokens", mock.URL+"/device"
@@ -237,15 +249,19 @@ func run(ctx context.Context, o options) (_ result, runErr error) {
 	events := mockupstream.DefaultStreamEvents("mock-model")
 	behavior := mockupstream.Behavior{Events: events, FirstByteDelay: delay, EventGap: (o.stream - delay) / time.Duration(len(events)-1)}
 	bad := make(map[string]bool)
+	retrySeconds := int64(o.duration/time.Second) + 60
+	if o.scenario == "storm-reprobe" {
+		retrySeconds = int64(reprobeDelay / time.Second)
+	}
 	importStarted := time.Now()
 	for start := 0; start < o.accounts; start += 500 {
 		entries := make([]map[string]string, 0, min(500, o.accounts-start))
 		for i := start; i < min(start+500, o.accounts); i++ {
 			identity := fmt.Sprintf("loadtest-%05d", i)
 			b := behavior
-			if o.scenario == "storm" && i < o.accounts*30/100 {
+			if (o.scenario == "storm" || o.scenario == "storm-reprobe") && i < o.accounts*30/100 {
 				bad[identity] = true
-				b = mockupstream.Behavior{Status: 429, RetryAfter: strconv.FormatInt(int64(o.duration/time.Second)+60, 10), Body: `{"error":{"type":"rate_limit_error"}}`}
+				b = mockupstream.Behavior{Status: 429, RetryAfter: strconv.FormatInt(retrySeconds, 10), Body: `{"error":{"type":"rate_limit_error"}}`}
 			}
 			mock.Script(identity, b)
 			entries = append(entries, map[string]string{"name": identity, "refresh_token": mock.Issue(identity)})
@@ -267,7 +283,7 @@ func run(ctx context.Context, o options) (_ result, runErr error) {
 			}
 		}
 	}
-	fmt.Fprintf(os.Stderr, "scenario=%s accounts=%d concurrency=%d duration=%s stream=%s first_byte_delay=%s cap=%d queue_wait=%s max_failover=%d refresh_rate=%g refresh_lead=%s import_seconds=%.3f\n", o.scenario, o.accounts, o.concurrency, o.duration, o.stream, delay, cfg.AccountConcurrency, cfg.QueueWait, cfg.MaxFailover, cfg.RefreshRate, cfg.RefreshLead, time.Since(importStarted).Seconds())
+	fmt.Fprintf(os.Stderr, "scenario=%s accounts=%d concurrency=%d duration=%s stream=%s body_bytes=%d first_byte_delay=%s cap=%d queue_wait=%s max_failover=%d refresh_rate=%g refresh_lead=%s import_seconds=%.3f\n", o.scenario, o.accounts, o.concurrency, o.duration, o.stream, o.bodyBytes, delay, cfg.AccountConcurrency, cfg.QueueWait, cfg.MaxFailover, cfg.RefreshRate, cfg.RefreshLead, time.Since(importStarted).Seconds())
 	uri := url.URL{Scheme: "file", Path: filepath.Join(dir, "pool.db"), RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
 	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
@@ -275,19 +291,37 @@ func run(ctx context.Context, o options) (_ result, runErr error) {
 	}
 	db.SetMaxOpenConns(1)
 	defer db.Close()
+	if o.scenario == "restart" {
+		if err := shutdown(); err != nil {
+			return r, err
+		}
+		if err := waitForLead(ctx, db, cfg.RefreshLead, o.accounts); err != nil {
+			return r, err
+		}
+		reopened, stopAgain, err := startGateway(cfg, &panics)
+		if err != nil {
+			return r, err
+		}
+		defer func() { runErr = errors.Join(runErr, stopAgain()) }()
+		m.base = reopened
+	}
 	monitor, stopMonitor := context.WithCancel(ctx)
 	monitored := make(chan error, 1)
-	go func() { monitored <- sampleAccounts(monitor, db, &r) }()
 	started := time.Now()
-	ok, failures, samples := load(ctx, o, client, gateway.URL, member.Key, delay)
+	var cycles refreshCycles
+	go func() { monitored <- sampleAccounts(monitor, db, &r, &cycles, measureRefresh, started) }()
+	samples, failures, stormPass, loadErr := exercise(ctx, o, m, member.Key, delay, bad, retrySeconds, cfg.MaxFailover)
 	stopMonitor()
 	if err := <-monitored; err != nil {
 		return r, err
 	}
+	if loadErr != nil {
+		return r, loadErr
+	}
 	if ctx.Err() != nil {
 		return r, errors.New("load test interrupted")
 	}
-	r.OK, r.Status529 = ok, failures["http_529"]
+	r.OK, r.Status529 = int64(len(samples)), failures["http_529"]
 	for _, count := range failures {
 		r.Errors += count
 	}
@@ -302,10 +336,6 @@ func run(ctx context.Context, o options) (_ result, runErr error) {
 		return r, err
 	}
 	r.NeedsLogin = max(r.NeedsLogin, overview.Stats.NeedsLogin)
-	cooling, err := checkStorm(ctx, m, bad)
-	if err != nil {
-		return r, err
-	}
 	if err := diagnostics(ctx, m, db, dir); err != nil {
 		return r, err
 	}
@@ -319,22 +349,55 @@ func run(ctx context.Context, o options) (_ result, runErr error) {
 		pass = pass && r.Status529 == 0
 	case "saturate":
 		pass = panics.Load() == 0 && r.Errors == r.Status529 && float64(r.OK) >= .9*float64(o.accounts*cfg.AccountConcurrency)*o.duration.Seconds()/o.stream.Seconds()
-	case "storm":
-		pass = pass && cooling == len(bad)
+	case "storm", "storm-reprobe":
+		pass = panics.Load() == 0 && stormPass
 	case "headroom":
 		pass = pass && r.P99OverheadMS < 5 && r.PeakRSSMB < 512
 	case "expiry":
-		pass = pass && r.NeedsLogin == 0 && r.RefreshBacklogPeak < 200
+		pass = pass && r.NeedsLogin == 0 && r.RefreshBacklogPeak < 200 && cycles.minVersion >= 3 && cycles.afterFirstPeak == 0 && r.P99OverheadMS < 5
+	case "restart":
+		pass = pass && r.NeedsLogin == 0 && r.RefreshBacklogPeak < 200 && cycles.minVersion >= 2 && r.P99OverheadMS < 5
 	}
-	fmt.Fprintf(os.Stderr, "pass=%t wall_seconds=%.3f samples=%d failures=%v panics=%d storm_cooling=%d/%d\n", pass, time.Since(started).Seconds(), len(samples), failures, panics.Load(), cooling, len(bad))
+	fmt.Fprintf(os.Stderr, "pass=%t wall_seconds=%.3f samples=%d failures=%v panics=%d\n", pass, time.Since(started).Seconds(), len(samples), failures, panics.Load())
+	r.pass = pass
 	return r, nil
 }
 
-func load(ctx context.Context, o options, client *http.Client, base, key string, delay time.Duration) (int64, map[string]int64, []float64) {
+// startGateway returns an idempotent shutdown that waits for the store lock
+// to be released before another App opens the same data directory.
+func startGateway(cfg config.Config, panics *atomic.Int64) (string, func() error, error) {
+	a, err := app.New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		return "", nil, err
+	}
+	workers, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- a.Run(workers) }()
+	// App.Run owns the workers and store. A second loopback listener exposes
+	// the same Handler because Run does not publish its ephemeral address.
+	gateway := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() {
+			if recover() != nil {
+				panics.Add(1)
+				http.Error(w, "handler panic", http.StatusInternalServerError)
+			}
+		}()
+		a.Handler().ServeHTTP(w, req)
+	}))
+	gateway.Config.ErrorLog = log.New(io.Discard, "", 0)
+	gateway.Start()
+	return gateway.URL, sync.OnceValue(func() error {
+		gateway.Close()
+		stop()
+		return <-done
+	}), nil
+}
+
+func load(ctx context.Context, o options, client *http.Client, base, key string, delay time.Duration) (map[string]int64, []float64) {
 	var mu sync.Mutex
-	var ok int64
 	failures := make(map[string]int64)
 	var samples []float64
+	body := bodyPrefix + strings.Repeat("x", o.bodyBytes-defaultBodyBytes) + bodySuffix
 	start := time.Now()
 	end := start.Add(o.duration)
 	var wg sync.WaitGroup
@@ -345,10 +408,9 @@ func load(ctx context.Context, o options, client *http.Client, base, key string,
 				return
 			}
 			for time.Now().Before(end) && ctx.Err() == nil {
-				overhead, failure := request(ctx, client, base, key, delay)
+				overhead, failure := request(ctx, client, base, key, body, delay)
 				mu.Lock()
 				if failure == "" {
-					ok++
 					samples = append(samples, overhead)
 				} else {
 					failures[failure]++
@@ -362,11 +424,10 @@ func load(ctx context.Context, o options, client *http.Client, base, key string,
 		})
 	}
 	wg.Wait()
-	return ok, failures, samples
+	return failures, samples
 }
 
-func request(ctx context.Context, client *http.Client, base, key string, delay time.Duration) (float64, string) {
-	const body = `{"model":"mock-model","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"Hello"}]}`
+func request(ctx context.Context, client *http.Client, base, key, body string, delay time.Duration) (float64, string) {
 	var firstByte time.Time
 	trace := &httptrace.ClientTrace{GotFirstResponseByte: func() { firstByte = time.Now() }}
 	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), "POST", base+"/v1/messages", strings.NewReader(body))
@@ -421,54 +482,6 @@ func percentile(samples []float64, quantile float64) float64 {
 		return 0
 	}
 	return samples[int(math.Ceil(quantile*float64(len(samples))))-1]
-}
-
-func sampleAccounts(ctx context.Context, db *sql.DB, r *result) error {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		var expired, login int
-		// Query only metadata through a separate read-only connection. Listing
-		// every account through a paginated API would repeatedly sort 10k rows.
-		err := db.QueryRowContext(ctx, `SELECT count(CASE WHEN access_exp <= ? THEN 1 END), count(CASE WHEN state = 'needs_login' THEN 1 END) FROM accounts`, time.Now().Unix()).Scan(&expired, &login)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if err != nil {
-			return errors.New("account sampling failed")
-		}
-		r.RefreshBacklogPeak = max(r.RefreshBacklogPeak, expired)
-		r.NeedsLogin = max(r.NeedsLogin, login)
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
-}
-
-func checkStorm(ctx context.Context, m management, bad map[string]bool) (int, error) {
-	if len(bad) == 0 {
-		return 0, nil
-	}
-	cooling := 0
-	for offset := 0; ; offset += 200 {
-		var page struct {
-			Total int
-			Items []struct{ Identity, State string }
-		}
-		if err := m.call(ctx, "GET", fmt.Sprintf("/admin/api/accounts?limit=200&offset=%d", offset), nil, &page); err != nil {
-			return 0, err
-		}
-		for _, account := range page.Items {
-			if bad[account.Identity] && account.State == "cooling" {
-				cooling++
-			}
-		}
-		if offset+len(page.Items) >= page.Total {
-			return cooling, nil
-		}
-	}
 }
 
 func diagnostics(ctx context.Context, m management, db *sql.DB, dir string) error {
