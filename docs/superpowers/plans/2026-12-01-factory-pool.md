@@ -40,7 +40,7 @@
   | 监听地址 | `127.0.0.1:8080` |
 
 - **SQLite pragma**：`journal_mode=WAL`、`synchronous=FULL`、`foreign_keys=ON`、`busy_timeout=5000`。数据库文件、`master.key` 和 `admin.token` 的权限都是 0600。
-- **提交**：每个任务至少提交一次。提交信息用英文，并以 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` 结尾。
+- **提交**：每个任务至少提交一次。提交信息用英文，并以 `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>` 结尾（按会话当时的署名规则；本分支全部提交均为此值）。
 
 ## Review Focus
 
