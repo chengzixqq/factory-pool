@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -101,6 +102,40 @@ func TestImportDuplicateIdentityReplacesCred(t *testing.T) {
 	}
 }
 
+func TestImportReplacedAccountName(t *testing.T) {
+	for _, tc := range []struct {
+		label, patched, inputName, want string
+		hasName                         bool
+	}{
+		{label: "keep PATCH name", patched: "Operations", want: "Operations"},
+		{label: "keep empty PATCH name"},
+		{label: "explicit rename", patched: "Operations", hasName: true, inputName: "Renamed", want: "Renamed"},
+		{label: "explicit empty name", patched: "Operations", hasName: true},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			f := newFixture(t, false)
+			id := importOne(t, f, "named")
+			patch, _ := json.Marshal(map[string]string{"name": tc.patched})
+			decode[map[string]any](t, f.request("PATCH", "/admin/api/accounts/"+id, string(patch)), 200)
+			entry := map[string]string{"refresh_token": f.m.Issue("named")}
+			if tc.hasName {
+				entry["name"] = tc.inputName
+			}
+			input, _ := json.Marshal(entry)
+			results := f.a.Import(t.Context(), string(input))
+			row, err := f.s.LoadAccount(t.Context(), id)
+			snap, ok := f.p.Get(id)
+			list := decode[struct{ Items []accountView }](t, f.request("GET", "/admin/api/accounts", ""), 200)
+			if len(results) != 1 || !results[0].Replaced || results[0].Error != "" || err != nil || !ok || len(list.Items) != 1 {
+				t.Fatal("re-import did not replace and publish one account")
+			}
+			if results[0].Name != tc.want || row.Name != tc.want || snap.Name != tc.want || list.Items[0].Name != tc.want {
+				t.Fatal("re-import returned or published an unexpected account name")
+			}
+		})
+	}
+}
+
 func TestImportInvalidTokenNotAdded(t *testing.T) {
 	f := newFixture(t, false)
 	token := f.m.Issue("once")
@@ -118,6 +153,116 @@ func TestImportInvalidTokenNotAdded(t *testing.T) {
 	rows, err := f.s.LoadAccounts(t.Context())
 	if err != nil || len(rows) != 1 {
 		t.Fatal("invalid token added a database row")
+	}
+}
+
+func TestImportCancellationDuringRotation(t *testing.T) {
+	f := newFixture(t, false)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.a.importSlots = make(chan struct{}, 1)
+	f.d.OAuth.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := http.DefaultTransport.RoundTrip(r)
+		if err != nil {
+			return nil, err
+		}
+		// The provider consumed the token, but the importer hasn't received the response.
+		cancel()
+		if err := r.Context().Err(); err != nil {
+			resp.Body.Close()
+			return nil, err
+		}
+		return resp, nil
+	})}
+	results := f.a.Import(ctx, f.m.Issue("one")+"\n"+f.m.Issue("two"))
+	rows, err := f.s.LoadAccounts(t.Context())
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("durable accounts after mid-rotation cancellation = %d, want 1", len(rows))
+	}
+	if len(results) != 2 || f.m.RefreshCount("one")+f.m.RefreshCount("two") != 1 {
+		t.Fatal("queued entry rotated after cancellation")
+	}
+	for _, result := range results {
+		if result.AccountID != rows[0].ID && result.Error != "导入已取消" {
+			t.Fatal("queued entry did not report cancellation")
+		}
+	}
+	_, rotated, err := refresh.OpenCred(f.v, rows[0].ID, rows[0].Cred)
+	if err != nil {
+		t.Fatal("could not open persisted rotation")
+	}
+	f.d.OAuth.HTTP = nil
+	if _, err := f.d.OAuth.Refresh(t.Context(), rotated); err != nil {
+		t.Fatal("persisted refresh token was unusable")
+	}
+}
+
+func TestImportUncertainRotation(t *testing.T) {
+	f := newFixture(t, false)
+	f.m.DropAfterRotate("dropped", 1)
+	results := f.a.Import(t.Context(), f.m.Issue("dropped")+"\ninvalid")
+	if len(results) != 2 || f.m.RefreshCount("dropped") != 1 {
+		t.Fatal("expected one consumed token with a dropped response")
+	}
+	if results[0].Error != "续期结果不确定，该令牌可能已失效，请重新登录" || results[1].Error != "续期验证失败" {
+		t.Fatal("uncertain rotation and definite rejection need distinct recovery messages")
+	}
+}
+
+func TestImportStopsBatchOnStoreFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		slots    int
+		replaced bool
+	}{
+		{"insert", 1, false},
+		{"load existing", 1, true},
+		{"four workers", 4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, false)
+			f.a.importSlots = make(chan struct{}, tc.slots)
+			if tc.replaced {
+				importOne(t, f, "batch")
+			}
+			before := f.m.RefreshCount("batch")
+			if err := f.s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// A closed SQLite store fails every load and write. Each input
+			// token is distinct, even though all belong to the same identity.
+			tokens := make([]string, 12)
+			for i := range tokens {
+				tokens[i] = f.m.Issue("batch")
+			}
+			results := f.a.Import(t.Context(), strings.Join(tokens, "\n"))
+			rotations := f.m.RefreshCount("batch") - before
+			if rotations < 1 || rotations > tc.slots {
+				t.Fatalf("upstream rotations with failed store = %d, want 1..%d", rotations, tc.slots)
+			}
+			attempts, skipped := 0, 0
+			for i, result := range results {
+				if result.Line != i+1 {
+					t.Fatal("storage failure lost input order")
+				}
+				switch result.Error {
+				case "保存账号凭据失败":
+					attempts++
+				case "存储不可用，导入中止":
+					skipped++
+				default:
+					t.Fatal("unexpected result for unavailable storage")
+				}
+			}
+			if attempts != rotations || skipped != len(tokens)-rotations {
+				t.Fatal("attempted and skipped entries did not match upstream rotations")
+			}
+			// The next batch gets its own admission decision.
+			f.a.Import(t.Context(), f.m.Issue("batch"))
+			if f.m.RefreshCount("batch")-before != rotations+1 {
+				t.Fatal("storage failure stopped a separate batch")
+			}
+		})
 	}
 }
 
@@ -192,6 +337,39 @@ func TestImportFormatsNamesAndLineNumbers(t *testing.T) {
 	results = f.a.Import(t.Context(), string(pretty))
 	if len(results) != 1 || results[0].Error != "" {
 		t.Fatal("multiline auth.json import failed")
+	}
+}
+
+func TestImportSkipsDuplicateRefreshTokens(t *testing.T) {
+	for _, format := range []string{"lines", "array"} {
+		t.Run(format, func(t *testing.T) {
+			f := newFixture(t, false)
+			token := f.m.Issue("repeat")
+			other := f.m.Issue("distinct")
+			invalid := fmt.Sprintf(`{"refresh_token":%q,"name":42}`, token)
+			first := fmt.Sprintf(`{"refresh_token":%q,"name":"First"}`, token)
+			dup := fmt.Sprintf(`{"refresh_token":%q,"name":"Duplicate"}`, token)
+			input := strings.Join([]string{"", "", invalid, first, "", dup, other, token}, "\n")
+			lines := []int{3, 4, 6, 7, 8}
+			if format == "array" {
+				input = fmt.Sprintf(`[%s,%s,%s,{"refresh_token":%q},%s]`, invalid, first, dup, other, dup)
+				lines = []int{1, 2, 3, 4, 5}
+			}
+			results := f.a.Import(t.Context(), input)
+			if n := f.m.RefreshCount("repeat"); n != 1 {
+				t.Fatalf("upstream calls for repeated token = %d, want 1", n)
+			}
+			if f.m.RefreshCount("distinct") != 1 || len(results) != len(lines) || results[1].Name != "First" {
+				t.Fatal("batch did not process the first valid occurrence and the distinct token")
+			}
+			duplicate := fmt.Sprintf("与第 %d 行重复", lines[1])
+			wantErrors := []string{"无效的导入条目", "", duplicate, "", duplicate}
+			for i, result := range results {
+				if result.Line != lines[i] || result.Error != wantErrors[i] || (result.Error == "") != (result.AccountID != "") {
+					t.Fatalf("incorrect line attribution or admission for result %d", i+1)
+				}
+			}
+		})
 	}
 }
 

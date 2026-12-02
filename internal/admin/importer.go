@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"factorypool/internal/pool"
@@ -29,8 +30,8 @@ type ImportResult struct {
 }
 
 type importEntry struct {
-	RefreshToken string `json:"refresh_token"`
-	Name         string `json:"name"`
+	RefreshToken string  `json:"refresh_token"`
+	Name         *string `json:"name"`
 	line         int
 	invalid      bool
 }
@@ -102,43 +103,61 @@ func (a *API) Import(ctx context.Context, text string) []ImportResult {
 	}
 	results := make([]ImportResult, len(entries))
 	var wg sync.WaitGroup
+	var storeFailed atomic.Bool
 	jobs := make(chan int)
 	for range min(4, len(entries)) {
 		wg.Go(func() {
 			for i := range jobs {
 				entry := entries[i]
-				result := ImportResult{Line: entry.line + prefixLines}
-				if entry.invalid {
-					result.Error = "无效的导入条目"
-					results[i] = result
-					continue
-				}
-				select {
-				case a.importSlots <- struct{}{}:
-				case <-ctx.Done():
-					result.Error = "导入已取消"
-					results[i] = result
-					continue
-				}
-				ts, err := a.d.OAuth.Refresh(ctx, entry.RefreshToken)
-				if err != nil {
-					result.Error = "续期验证失败"
-				} else {
-					adopted := a.adopt(ctx, ts, entry.Name, entry.RefreshToken)
-					adopted.Line = result.Line
-					result = adopted
-				}
-				<-a.importSlots
+				result := a.rotateAndAdopt(ctx, entry, &storeFailed)
+				result.Line = entry.line + prefixLines
 				results[i] = result
 			}
 		})
 	}
-	for i := range entries {
-		jobs <- i
+	firstLine := make(map[string]int, len(entries))
+	for i, entry := range entries {
+		line := entry.line + prefixLines
+		if entry.invalid {
+			results[i] = ImportResult{Line: line, Error: "无效的导入条目"}
+		} else if first, seen := firstLine[entry.RefreshToken]; seen {
+			results[i] = ImportResult{Line: line, Error: fmt.Sprintf("与第 %d 行重复", first)}
+		} else {
+			firstLine[entry.RefreshToken] = line
+			jobs <- i
+		}
 	}
 	close(jobs)
 	wg.Wait()
 	return results
+}
+
+func (a *API) rotateAndAdopt(ctx context.Context, entry importEntry, storeFailed *atomic.Bool) ImportResult {
+	select {
+	case a.importSlots <- struct{}{}:
+		defer func() { <-a.importSlots }()
+	case <-ctx.Done():
+		return ImportResult{Error: "导入已取消"}
+	}
+	// A worker may have reported a storage failure while this one waited.
+	if storeFailed.Load() {
+		return ImportResult{Error: "存储不可用，导入中止"}
+	}
+	// Both select cases can be ready. Only detach a rotation once admitted.
+	if ctx.Err() != nil {
+		return ImportResult{Error: "导入已取消"}
+	}
+	rotateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	ts, err := a.d.OAuth.Refresh(rotateCtx, entry.RefreshToken)
+	cancel()
+	if err != nil {
+		var uncertain *refresh.UncertainError
+		if errors.As(err, &uncertain) {
+			return ImportResult{Error: "续期结果不确定，该令牌可能已失效，请重新登录"}
+		}
+		return ImportResult{Error: "续期验证失败"}
+	}
+	return a.adopt(ctx, ts, entry.Name, entry.RefreshToken, storeFailed)
 }
 
 func (a *API) probe(ctx context.Context, access string) string {
@@ -164,7 +183,7 @@ func (a *API) probe(ctx context.Context, access string) string {
 
 // adopt retains a successfully rotated pair even when its probe fails or its
 // caller cancels. Only encrypted credentials cross the store boundary.
-func (a *API) adopt(ctx context.Context, ts refresh.TokenSet, name, original string) ImportResult {
+func (a *API) adopt(ctx context.Context, ts refresh.TokenSet, explicitName *string, original string, storeFailed *atomic.Bool) ImportResult {
 	lastError := a.probe(ctx, ts.Access)
 	state := pool.Active
 	if lastError != "" {
@@ -182,11 +201,15 @@ func (a *API) adopt(ctx context.Context, ts refresh.TokenSet, name, original str
 	if !replaced {
 		id = newID()
 	}
-	if name == "" {
-		name = ts.Email
+	var name string
+	if explicitName != nil {
+		name = *explicitName
 	}
-	if name == "" {
-		name = "account-" + id[:8]
+	if !replaced && name == "" {
+		name = ts.Email
+		if name == "" {
+			name = "account-" + id[:8]
+		}
 	}
 	result := ImportResult{AccountID: id, Name: name, Replaced: replaced, Error: lastError}
 	now := time.Now()
@@ -194,29 +217,39 @@ func (a *API) adopt(ctx context.Context, ts refresh.TokenSet, name, original str
 	if replaced {
 		current, err := a.d.Store.LoadAccount(persistCtx, id)
 		if err != nil {
+			storeFailed.Store(true)
 			result.Error = "保存账号凭据失败"
 			return result
 		}
 		row.Concurrency = current.Concurrency
+		if explicitName == nil {
+			row.Name, result.Name = current.Name, current.Name
+		}
 		saved, err := saveImportedCred(persistCtx, a.d.Store, a.d.Pool, a.d.Vault, row)
 		if err != nil {
+			storeFailed.Store(true)
 			result.Error = "保存账号凭据失败"
 			return result
 		}
 		row.CredVersion = saved.CredVersion
-		if err := a.d.Store.PatchAccount(persistCtx, id, store.AccountPatch{Name: &row.Name, State: &row.State, LastError: &row.LastError}); err != nil {
+		if err := a.d.Store.PatchAccount(persistCtx, id, store.AccountPatch{Name: explicitName, State: &row.State, LastError: &row.LastError}); err != nil {
+			storeFailed.Store(true)
+			row.Name, result.Name = current.Name, current.Name
 			result.Error = "保存账号状态失败"
 		}
 	} else if err := a.d.Store.InsertAccount(persistCtx, row); err != nil {
+		storeFailed.Store(true)
 		result.Error = "保存账号凭据失败"
 		return result
 	}
-	expires, err := publishImportedCred(persistCtx, a.d.Store, a.d.Pool, a.d.Vault, pool.AccountInit{ID: id, Name: name, Identity: identity, State: state, Cap: row.Concurrency, AccessToken: ts.Access, RefreshToken: ts.Refresh, AccessExp: ts.Expires, RefreshedAt: now, CredVersion: row.CredVersion, LastError: lastError})
+	expires, err := publishImportedCred(persistCtx, a.d.Store, a.d.Pool, a.d.Vault, pool.AccountInit{ID: id, Name: row.Name, Identity: identity, State: state, Cap: row.Concurrency, AccessToken: ts.Access, RefreshToken: ts.Refresh, AccessExp: ts.Expires, RefreshedAt: now, CredVersion: row.CredVersion, LastError: lastError})
 	if err != nil {
+		storeFailed.Store(true)
 		result.Error = "核验账号凭据失败"
+	} else {
+		delete(a.names, id)
 	}
 	a.d.Refresher.Schedule(id, expires)
-	delete(a.names, id)
 	return result
 }
 
