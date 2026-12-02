@@ -59,6 +59,30 @@ func TestPumpIdleTimeout(t *testing.T) {
 	})
 }
 
+type slowWriter struct {
+	*httptest.ResponseRecorder
+	delay time.Duration
+}
+
+func (w *slowWriter) Write(p []byte) (int, error) {
+	time.Sleep(w.delay)
+	return w.ResponseRecorder.Write(p)
+}
+
+func TestPumpSlowClientIsNotUpstreamIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := timedPipe(t, func(upstream *io.PipeWriter) {
+			io.WriteString(upstream, "a")
+			io.WriteString(upstream, "b")
+		})
+		w := &slowWriter{ResponseRecorder: httptest.NewRecorder(), delay: 150 * time.Millisecond}
+		n, err := Pump(context.Background(), w, src, nil, 100*time.Millisecond, nil)
+		if n != 2 || err != nil {
+			t.Errorf("pump = %d, %v; want 2, nil", n, err)
+		}
+	})
+}
+
 func timedPipe(t *testing.T, produce func(*io.PipeWriter)) *io.PipeReader {
 	t.Helper()
 	src, upstream := io.Pipe()

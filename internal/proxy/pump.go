@@ -111,11 +111,11 @@ func Pump(ctx context.Context, w http.ResponseWriter, src io.Reader, prefix []by
 				return written, ErrClientGone
 			}
 			if read.n > 0 {
-				if timer != nil {
-					timer.Reset(idle)
-				}
 				if err := forward(buf[:read.n]); err != nil {
 					return written, err
+				}
+				if timer != nil {
+					timer.Reset(idle)
 				}
 			}
 			if errors.Is(read.err, io.EOF) {
