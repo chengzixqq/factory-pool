@@ -110,7 +110,7 @@ func TestImportReplacedAccountName(t *testing.T) {
 		{label: "keep PATCH name", patched: "Operations", want: "Operations"},
 		{label: "keep empty PATCH name"},
 		{label: "explicit rename", patched: "Operations", hasName: true, inputName: "Renamed", want: "Renamed"},
-		{label: "explicit empty name", patched: "Operations", hasName: true},
+		{label: "explicit empty name", patched: "Operations", hasName: true, want: "Operations"},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			f := newFixture(t, false)
@@ -197,6 +197,42 @@ func TestImportCancellationDuringRotation(t *testing.T) {
 	}
 }
 
+func TestImportCancellationDuringProbe(t *testing.T) {
+	for _, replaced := range []bool{false, true} {
+		t.Run(map[bool]string{false: "new", true: "existing"}[replaced], func(t *testing.T) {
+			f := newFixture(t, false)
+			var id string
+			if replaced {
+				id = importOne(t, f, "probe-cancel")
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f.a.d.HTTP.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				cancel()
+				return http.DefaultTransport.RoundTrip(r)
+			})
+			results := f.a.Import(ctx, f.m.Issue("probe-cancel"))
+			if ctx.Err() == nil || len(results) != 1 || results[0].AccountID == "" || results[0].Replaced != replaced {
+				t.Fatal("import did not reach the probe cancellation window")
+			}
+			if replaced && results[0].AccountID != id {
+				t.Fatal("re-import changed the existing account ID")
+			}
+			row, err := f.s.LoadAccount(t.Context(), results[0].AccountID)
+			snap, ok := f.p.Get(results[0].AccountID)
+			if err != nil || !ok {
+				t.Fatal("probe cancellation lost the durable or published account")
+			}
+			if row.State != "active" || snap.State != pool.Active {
+				t.Fatalf("account state after probe cancellation: durable = %s, published = %s, want active", row.State, snap.State)
+			}
+			if results[0].Error != "" || row.LastError != "" || snap.LastError != "" {
+				t.Fatal("successful probe retained a cancellation error")
+			}
+		})
+	}
+}
+
 func TestImportUncertainRotation(t *testing.T) {
 	f := newFixture(t, false)
 	f.m.DropAfterRotate("dropped", 1)
@@ -245,10 +281,13 @@ func TestImportStopsBatchOnStoreFailure(t *testing.T) {
 				if result.Line != i+1 {
 					t.Fatal("storage failure lost input order")
 				}
+				if strings.Contains(result.Error, tokens[i]) {
+					t.Fatal("storage failure exposed an input credential")
+				}
 				switch result.Error {
-				case "保存账号凭据失败":
+				case "保存账号凭据失败，该令牌已失效，请重新登录":
 					attempts++
-				case "存储不可用，导入中止":
+				case "存储不可用，导入中止，该令牌未使用，可重新提交":
 					skipped++
 				default:
 					t.Fatal("unexpected result for unavailable storage")
@@ -263,6 +302,27 @@ func TestImportStopsBatchOnStoreFailure(t *testing.T) {
 				t.Fatal("storage failure stopped a separate batch")
 			}
 		})
+	}
+}
+
+func TestImportSaveFailureRequiresLogin(t *testing.T) {
+	f := newFixture(t, false)
+	id := importOne(t, f, "save-failure")
+	row, err := f.s.LoadAccount(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exhaust the durable version so loading succeeds but saving cannot.
+	if err := f.s.SaveCred(t.Context(), id, row.Cred, 1<<63-1, row.AccessExp, row.RefreshedAt); err != nil {
+		t.Fatal(err)
+	}
+	before := f.m.RefreshCount("save-failure")
+	results := f.a.Import(t.Context(), f.m.Issue("save-failure"))
+	if f.m.RefreshCount("save-failure") != before+1 {
+		t.Fatal("save failure did not follow an upstream rotation")
+	}
+	if len(results) != 1 || results[0].Error != "保存账号凭据失败，该令牌已失效，请重新登录" {
+		t.Fatal("save failure did not instruct the administrator to log in again")
 	}
 }
 

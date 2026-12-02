@@ -141,7 +141,7 @@ func (a *API) rotateAndAdopt(ctx context.Context, entry importEntry, storeFailed
 	}
 	// A worker may have reported a storage failure while this one waited.
 	if storeFailed.Load() {
-		return ImportResult{Error: "存储不可用，导入中止"}
+		return ImportResult{Error: "存储不可用，导入中止，该令牌未使用，可重新提交"}
 	}
 	// Both select cases can be ready. Only detach a rotation once admitted.
 	if ctx.Err() != nil {
@@ -184,7 +184,7 @@ func (a *API) probe(ctx context.Context, access string) string {
 // adopt retains a successfully rotated pair even when its probe fails or its
 // caller cancels. Only encrypted credentials cross the store boundary.
 func (a *API) adopt(ctx context.Context, ts refresh.TokenSet, explicitName *string, original string, storeFailed *atomic.Bool) ImportResult {
-	lastError := a.probe(ctx, ts.Access)
+	lastError := a.probe(context.WithoutCancel(ctx), ts.Access)
 	state := pool.Active
 	if lastError != "" {
 		state = pool.Disabled
@@ -200,6 +200,9 @@ func (a *API) adopt(ctx context.Context, ts refresh.TokenSet, explicitName *stri
 	id, replaced := a.d.Pool.FindByIdentity(identity)
 	if !replaced {
 		id = newID()
+	}
+	if explicitName != nil && *explicitName == "" {
+		explicitName = nil
 	}
 	var name string
 	if explicitName != nil {
@@ -218,7 +221,7 @@ func (a *API) adopt(ctx context.Context, ts refresh.TokenSet, explicitName *stri
 		current, err := a.d.Store.LoadAccount(persistCtx, id)
 		if err != nil {
 			storeFailed.Store(true)
-			result.Error = "保存账号凭据失败"
+			result.Error = "保存账号凭据失败，该令牌已失效，请重新登录"
 			return result
 		}
 		row.Concurrency = current.Concurrency
@@ -228,7 +231,7 @@ func (a *API) adopt(ctx context.Context, ts refresh.TokenSet, explicitName *stri
 		saved, err := saveImportedCred(persistCtx, a.d.Store, a.d.Pool, a.d.Vault, row)
 		if err != nil {
 			storeFailed.Store(true)
-			result.Error = "保存账号凭据失败"
+			result.Error = "保存账号凭据失败，该令牌已失效，请重新登录"
 			return result
 		}
 		row.CredVersion = saved.CredVersion
@@ -239,7 +242,7 @@ func (a *API) adopt(ctx context.Context, ts refresh.TokenSet, explicitName *stri
 		}
 	} else if err := a.d.Store.InsertAccount(persistCtx, row); err != nil {
 		storeFailed.Store(true)
-		result.Error = "保存账号凭据失败"
+		result.Error = "保存账号凭据失败，该令牌已失效，请重新登录"
 		return result
 	}
 	expires, err := publishImportedCred(persistCtx, a.d.Store, a.d.Pool, a.d.Vault, pool.AccountInit{ID: id, Name: row.Name, Identity: identity, State: state, Cap: row.Concurrency, AccessToken: ts.Access, RefreshToken: ts.Refresh, AccessExp: ts.Expires, RefreshedAt: now, CredVersion: row.CredVersion, LastError: lastError})
