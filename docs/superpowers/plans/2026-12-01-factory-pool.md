@@ -268,8 +268,9 @@ func (p *Pool) SetDisabled(id string, b bool)
 func (p *Pool) SetCap(id string, cap int)   // cap 为 0 表示使用 DefaultCap
 func (p *Pool) Acquire(ctx, stickyKey string, exclude []string) (*Lease, error)
 func (l *Lease) Release(tokens int64)       // 可以重复调用，只生效一次
-func (p *Pool) Report(id string, o Outcome)
-func (p *Pool) UpdateToken(id, access, refresh string, exp time.Time, version int64) bool // 账号已删除时返回 false
+func (p *Pool) Report(id string, o Outcome)   // 无租约的调用方用它，按当前凭据版本处理
+func (l *Lease) Report(o Outcome)             // 有租约时必须用它（裁定 T3-c）
+func (p *Pool) UpdateToken(id, access, refresh string, exp time.Time, version int64) bool // 仅当账号不存在时返回 false
 func (p *Pool) Credentials(id string) (refresh string, version int64, ok bool)
 func (p *Pool) MarkNeedsLogin(id, reason string)
 func (p *Pool) FindByIdentity(identity string) (id string, ok bool)
@@ -648,6 +649,8 @@ func (r *Registry) WriteText(w io.Writer)
 
 | 上游结果 | 处理 |
 |---|---|
+> 执行期裁定 T3-c（已实现）：下表的 `Report(...)` 一律指 **`lease.Report(...)`**，不是 `p.Report(id, ...)`。租约会带上签发时的凭据版本，让池子忽略旧令牌带来的迟到 401/403。用错方法会让「兄弟请求的迟到 401 把刚续期成功的账号打成 NeedsLogin」这个缺陷复活——默认单账号并发是 2，正常运行就会触发。
+
 | 连接错误，且还没写出任何字节 | `Report(Network)`，换号 |
 | 401 / 403 | `Report(Unauthorized / Forbidden)`，换号 |
 | 429，且响应体命中 `QuotaPatterns` | `Report(Quota, RetryAfter)`，换号 |
