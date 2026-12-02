@@ -54,6 +54,17 @@ func (p *Pool) scheduleCooldown(a *account) {
 }
 
 func (p *Pool) Report(id string, o Outcome) {
+	p.report(id, o, nil)
+}
+
+func (l *Lease) Report(o Outcome) {
+	if l == nil || l.claim == nil {
+		return
+	}
+	l.claim.pool.report(l.AccountID, o, &l.credentialVersion)
+}
+
+func (p *Pool) report(id string, o Outcome, credentialVersion *int64) {
 	now := p.opts.Now()
 	delay := o.RetryAfter
 	if o.Kind == Quota && delay <= 0 {
@@ -72,6 +83,10 @@ func (p *Pool) Report(id string, o Outcome) {
 		return
 	}
 	if a.State == Disabled || a.State == NeedsLogin {
+		p.mu.Unlock()
+		return
+	}
+	if credentialVersion != nil && *credentialVersion < a.CredVersion && (o.Kind == Unauthorized || o.Kind == Forbidden) {
 		p.mu.Unlock()
 		return
 	}

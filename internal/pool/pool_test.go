@@ -277,16 +277,40 @@ func TestExcludeSkipsTried(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		head := queued(t, p, ctx, 1, "A", "B")
 		next := queued(t, p, t.Context(), 2, "A")
+		directCtx, directCancel := context.WithCancel(t.Context())
+		defer directCancel()
+		direct := make(chan acquireResult, 1)
+		go func() {
+			l, err := p.Acquire(directCtx, "", nil)
+			direct <- acquireResult{l, err}
+		}()
+		synctest.Wait()
+		select {
+		case result := <-direct:
+			if result.err != nil || result.l == nil || result.l.AccountID != "A" {
+				t.Fatalf("new request did not use free A: lease=%v error=%v", result.l, result.err)
+			}
+			result.l.Release(0)
+		default:
+			directCancel()
+			synctest.Wait()
+			<-direct
+			t.Fatal("new request queued behind a head that excluded every available account")
+		}
 		l.Release(0)
 		synctest.Wait()
-		if p.Stats().Waiting != 2 {
-			t.Fatal("excluded head was granted a lease or bypassed")
+		if p.Stats().Waiting != 1 {
+			t.Fatal("queue did not skip the excluded head for the next eligible waiter")
 		}
 		cancel()
 		if r := <-head; !errors.Is(r.err, context.Canceled) || r.l != nil {
 			t.Fatal("excluded head was not cancelled")
 		}
-		handed(t, next).Release(0)
+		if lease := handed(t, next); lease.AccountID != "B" {
+			t.Fatalf("next eligible waiter received %q, want B", lease.AccountID)
+		} else {
+			lease.Release(0)
+		}
 	})
 }
 
@@ -359,6 +383,34 @@ func TestReport401(t *testing.T) {
 		if len(refreshes) != 0 {
 			t.Fatalf("unexpected refresh count: %d", len(refreshes))
 		}
+	})
+}
+
+func TestLeaseReportIgnoresOldCredentialFailures(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := New(testOptions())
+		a := accountAt("A", time.Now())
+		p.Upsert(a)
+		first, late := acquire(t, p, ""), acquire(t, p, "")
+
+		first.Report(Outcome{Kind: Unauthorized, Message: "401"})
+		if s := snapshot(t, p, "A"); s.State != Active {
+			t.Fatalf("first unauthorized report changed active state: %+v", s)
+		}
+		if !p.UpdateToken("A", "fresh-access", "fresh-refresh", time.Now().Add(time.Hour), 2) {
+			t.Fatal("successful refresh was rejected")
+		}
+
+		late.Report(Outcome{Kind: Unauthorized, Message: "late 401"})
+		if s := snapshot(t, p, "A"); s.State != Active {
+			t.Fatalf("late old-token 401 changed account state: %+v", s)
+		}
+		late.Report(Outcome{Kind: Forbidden, Message: "late 403"})
+		if s := snapshot(t, p, "A"); s.State != Active {
+			t.Fatalf("late old-token 403 changed account state: %+v", s)
+		}
+		first.Release(0)
+		late.Release(0)
 	})
 }
 
@@ -567,8 +619,11 @@ func TestDisableWhileLeased(t *testing.T) {
 		p.Report("A", Outcome{Kind: Network})
 		p.MarkNeedsLogin("A", "late failure")
 		l.Release(0)
-		if p.UpdateToken("A", "", "", time.Now(), 2) || p.Stats() != (Stats{Disabled: 1}) {
-			t.Fatalf("disabled account mutated by in-flight work: %+v", p.Stats())
+		if !p.UpdateToken("A", "fresh-access", "fresh-refresh", time.Now().Add(time.Hour), 2) || p.Stats() != (Stats{Disabled: 1}) {
+			t.Fatalf("disabled account rejected refreshed credentials or changed state: %+v", p.Stats())
+		}
+		if refresh, version, ok := p.Credentials("A"); !ok || refresh != "fresh-refresh" || version != 2 {
+			t.Fatalf("disabled account did not retain refreshed credentials: refresh=%q version=%d ok=%t", refresh, version, ok)
 		}
 		overloaded(t, p)
 		p.SetDisabled("A", false)
@@ -599,7 +654,7 @@ func TestDisableWhileLeased(t *testing.T) {
 			t.Fatalf("identity query: %+v total=%d", rows, total)
 		}
 	})
-	t.Run("resume pending refresh", func(t *testing.T) {
+	t.Run("disabled account accepts refresh", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			o := testOptions()
 			o.QueueMax = 0
@@ -612,14 +667,21 @@ func TestDisableWhileLeased(t *testing.T) {
 				t.Fatal("missing initial refresh")
 			}
 			p.SetDisabled("A", true)
-			if p.UpdateToken("A", "", "", time.Now(), 2) {
-				t.Fatal("disabled account accepted late refresh")
+			if !p.UpdateToken("A", "fresh-access", "fresh-refresh", time.Now().Add(time.Hour), 2) {
+				t.Fatal("disabled account rejected refreshed credentials")
+			}
+			if refresh, version, ok := p.Credentials("A"); !ok || refresh != "fresh-refresh" || version != 2 {
+				t.Fatalf("disabled account did not retain refreshed credentials: refresh=%q version=%d ok=%t", refresh, version, ok)
 			}
 			p.SetDisabled("A", false)
-			overloaded(t, p)
+			lease := acquire(t, p, "")
+			if lease.AccessToken != "fresh-access" || snapshot(t, p, "A").State != Active {
+				t.Fatalf("reenabled account did not serve refreshed credentials: lease=%+v", lease)
+			}
+			lease.Release(0)
 			synctest.Wait()
-			if len(urgent) != 1 || <-urgent != "A" {
-				t.Fatal("reenabled stale account never requested a new refresh")
+			if len(urgent) != 0 {
+				t.Fatalf("freshly refreshed account requested another refresh: %d", len(urgent))
 			}
 		})
 	})

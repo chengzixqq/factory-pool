@@ -177,7 +177,7 @@ func (p *Pool) UpdateToken(id, access, refresh string, exp time.Time, version in
 	var refreshes []string
 	p.mu.Lock()
 	a := p.accounts[id]
-	if a == nil || a.State == Disabled {
+	if a == nil {
 		p.mu.Unlock()
 		return false
 	}

@@ -45,6 +45,7 @@ type Pool struct {
 
 type Lease struct {
 	AccountID, AccessToken string
+	credentialVersion      int64
 	claim                  *reservation
 }
 
@@ -186,23 +187,30 @@ func (p *Pool) grant(a *account, key string, now time.Time) *Lease {
 	p.inflight++
 	p.syncFree(a)
 	p.sticky.set(key, a.ID, now)
-	return &Lease{AccountID: a.ID, AccessToken: a.AccessToken, claim: &reservation{p, a}}
+	return &Lease{
+		AccountID: a.ID, AccessToken: a.AccessToken,
+		credentialVersion: a.CredVersion, claim: &reservation{p, a},
+	}
 }
 
-// Reserve one slot for the FIFO head before unlocking. Its receiver passes
-// the turn to the next waiter if more slots are available.
+// Reserve one slot for the first eligible waiter before unlocking. Its
+// receiver passes the turn to the next waiter if more slots are available.
 func (p *Pool) serveHead(preferred *account, now time.Time, refreshes *[]string) {
-	e := p.waiters.Front()
-	if e == nil {
-		return
-	}
-	w := e.Value.(*waiter)
-	a := p.choose(preferred, w.key, w.excluded, now, refreshes)
-	if a != nil {
-		p.waiters.Remove(e)
-		w.element = nil
-		w.lease = p.grant(a, w.key, now)
-		close(w.ready)
+	for e, examined := p.waiters.Front(), 0; e != nil && examined < 8; examined++ {
+		next := e.Next()
+		w := e.Value.(*waiter)
+		if preferred != nil && w.excluded[preferred.ID] {
+			e = next
+			continue
+		}
+		if a := p.choose(preferred, w.key, w.excluded, now, refreshes); a != nil {
+			p.waiters.Remove(e)
+			w.element = nil
+			w.lease = p.grant(a, w.key, now)
+			close(w.ready)
+			return
+		}
+		e = next
 	}
 }
 
@@ -228,13 +236,11 @@ func (p *Pool) Acquire(ctx context.Context, stickyKey string, exclude []string) 
 	now := p.opts.Now()
 	var refreshes []string
 	p.mu.Lock()
-	if p.waiters.Len() == 0 {
-		if a := p.choose(nil, stickyKey, excluded, now, &refreshes); a != nil {
-			l := p.grant(a, stickyKey, now)
-			p.mu.Unlock()
-			p.notifyRefresh(refreshes)
-			return l, nil
-		}
+	if a := p.choose(nil, stickyKey, excluded, now, &refreshes); a != nil {
+		l := p.grant(a, stickyKey, now)
+		p.mu.Unlock()
+		p.notifyRefresh(refreshes)
+		return l, nil
 	}
 	if p.waiters.Len() >= p.opts.QueueMax || p.opts.QueueWait <= 0 {
 		p.mu.Unlock()
