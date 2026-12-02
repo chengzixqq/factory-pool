@@ -11,6 +11,8 @@ services:
       FP_ADMIN_TOKEN: "${FP_ADMIN_TOKEN:-}"
       FP_REFRESH_RATE: "${FP_REFRESH_RATE:-5}"
       FP_REFRESH_LEAD: "${FP_REFRESH_LEAD:-30m}"
+      FP_BACKUP_INTERVAL: "${FP_BACKUP_INTERVAL:-15m}"
+      FP_BACKUP_KEEP: "${FP_BACKUP_KEEP:-96}"
     restart: unless-stopped
     stop_grace_period: 100s
 

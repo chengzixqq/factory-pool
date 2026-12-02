@@ -59,7 +59,7 @@ export ANTHROPIC_SMALL_FAST_MODEL='pool-fast'
 
 Compose 将 `FP_BACKUP_DIR` 设为 `/backup`。服务默认每 15 分钟生成一个 SQLite 快照，保留最近 96 份，文件名为 `pool-YYYYMMDD-HHMMSS.db`（UTC），写到宿主机的 `FP_BACKUP_HOST_DIR`（默认 `./backup`）。备份应放到**另一块盘或另一台机器**，可将 `FP_BACKUP_HOST_DIR` 指向另一块盘的目录，或将快照复制到另一台机器。
 
-**从数据卷取出 `master.key` 并与数据库备份分开保存。** 它是 32 字节的二进制文件，需按文件复制，不能当文本复制粘贴。恢复账号凭据时需要备份对应的原始密钥。备份失败时只记录 `database backup or retention failed` 日志，首次启动 15 分钟后应确认备份目录里已有快照文件。
+**从数据卷取出 `master.key` 并与数据库备份分开保存。** 它是 32 字节的二进制文件，需按文件复制，不能当文本复制粘贴。恢复账号凭据时需要备份对应的原始密钥。备份失败时只记录 `database backup or retention failed` 日志，首次启动 15 分钟后应确认备份目录里已有快照文件。间隔和保留份数可用 `FP_BACKUP_INTERVAL`、`FP_BACKUP_KEEP` 调整（已在 compose 与 `.env.example` 中给出）；只在 shell 里 `export` 这两个变量不会生效，必须写进 `.env` 或 compose 的 `environment`。
 
 1. 在旧宿主机查找项目名，然后在旧项目目录核对目标项目的容器。将 `<旧项目名>` 替换为 `docker compose ls --all` 显示的实际项目名。
 
