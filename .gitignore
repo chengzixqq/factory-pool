@@ -1,0 +1,4 @@
+data/
+backup/
+.env
+.claude/settings.local.json
