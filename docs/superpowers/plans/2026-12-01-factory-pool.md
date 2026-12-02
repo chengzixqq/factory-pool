@@ -745,6 +745,7 @@ func (a *API) Import(ctx, text string) []ImportResult
 3. **确定身份和名称。**
    - 身份：JWT 的 `sub`；没有 `sub` 时用 `"fp:"+Digest(原令牌)[:16]`。
    - 名称：依次取 `name`、`email`、`"account-"+id[:8]`。
+   - **账号 ID 必须是 32 个小写十六进制字符**（16 字节随机数的 hex 编码），由单一函数生成，并配一个测试断言生成的 ID 能通过 `refresh.pendingPath` 的校验（执行期裁定 T5-g）。原因：续期器用账号 ID 作为未落库凭据的溢出文件名。含 `/` 的 ID（标准 base64 约 28% 命中）拿不到溢出文件保护，崩溃或强杀会丢掉这一代凭据、账号只能重新登录；超长或含 NUL 的 ID 还会让该账号的凭据永久挂起。十六进制同时消除大小写不敏感文件系统上的 ID 冲突。不要用标准 base64、不要用可由用户输入决定的 ID。
 4. **身份已存在**（`FindByIdentity` 命中）：
    - 在原 `id` 上 `SaveCred(version+1)`，然后 `PatchAccount(State=active, LastError="")`。
    - 调用 `pool.Upsert`，传入新凭据并把 `State` 设为 Active。
