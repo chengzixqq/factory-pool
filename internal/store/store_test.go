@@ -776,3 +776,31 @@ func TestCloseDrainsUsageAfterAsyncWriteFailure(t *testing.T) {
 		t.Errorf("failed async writes after Close() = %d, want 1", got)
 	}
 }
+
+func TestLoadAccountByID(t *testing.T) {
+	s, _ := newTestStore(t)
+	want := insertTestAccount(t, s)
+	other := want
+	other.ID, other.Identity, other.Cred = "acc-2", "identity-2", []byte{0x93}
+	if err := s.InsertAccount(t.Context(), other); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadAccount(t.Context(), want.ID)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("LoadAccount returned the wrong row, error = %v", err)
+	}
+	if _, err := s.LoadAccount(t.Context(), "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing account error = %v, want ErrNotFound", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := s.LoadAccount(ctx, want.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled read error = %v", err)
+	}
+	if err := s.DeleteAccount(t.Context(), want.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LoadAccount(t.Context(), want.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted account error = %v, want ErrNotFound", err)
+	}
+}

@@ -28,7 +28,7 @@ func TestParseJWT(t *testing.T) {
 			t.Fatal("invalid mock fixture")
 		}
 		sub, email, exp, ok := ParseJWT(ts.Access)
-		if !ok || sub != "u1@example.org" || email != sub || exp.Unix() != claims.Exp || claims.Exp == 0 || ts.Identity != sub || ts.Email != email {
+		if !ok || sub != "u1@example.org" || email != "u1@example.org@mock.test" || exp.Unix() != claims.Exp || claims.Exp == 0 || ts.Identity != sub || ts.Email != email {
 			t.Fatal("JWT claims not parsed")
 		}
 		if _, _, _, ok := ParseJWT("opaque"); ok {

@@ -14,7 +14,7 @@ type tokenBucket struct {
 	now                    func() time.Time
 }
 
-func (b *tokenBucket) wait() {
+func (b *tokenBucket) wait(stop <-chan struct{}) bool {
 	for {
 		b.mu.Lock()
 		now := b.now()
@@ -25,10 +25,16 @@ func (b *tokenBucket) wait() {
 		if b.tokens >= 1 {
 			b.tokens--
 			b.mu.Unlock()
-			return
+			return true
 		}
 		delay := time.Duration(math.Ceil((1 - b.tokens) / b.rate * float64(time.Second)))
 		b.mu.Unlock()
-		time.Sleep(max(delay, time.Nanosecond))
+		timer := time.NewTimer(max(delay, time.Nanosecond))
+		select {
+		case <-stop:
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
 	}
 }

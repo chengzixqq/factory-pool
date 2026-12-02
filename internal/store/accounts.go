@@ -41,6 +41,21 @@ func (s *Store) LoadAccounts(ctx context.Context) ([]AccountRow, error) {
 	return accounts, rows.Err()
 }
 
+// LoadAccount reads a single account, including its guarded credentials.
+func (s *Store) LoadAccount(ctx context.Context, id string) (AccountRow, error) {
+	var row AccountRow
+	err := s.readDB.QueryRowContext(ctx, `SELECT id, name, identity, state, last_error,
+        concurrency, cred, cred_version, access_exp, cooldown_until, refreshed_at, created_at
+        FROM accounts WHERE id = ?`, id).Scan(
+		&row.ID, &row.Name, &row.Identity, &row.State, &row.LastError,
+		&row.Concurrency, &row.Cred, &row.CredVersion, &row.AccessExp,
+		&row.CooldownUntil, &row.RefreshedAt, &row.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AccountRow{}, ErrNotFound
+	}
+	return row, err
+}
+
 func (s *Store) InsertAccount(ctx context.Context, row AccountRow) error {
 	return s.do(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO accounts

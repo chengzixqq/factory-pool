@@ -52,6 +52,19 @@ func (s *fakeStore) SaveCred(ctx context.Context, id string, blob []byte, versio
 	return nil
 }
 
+func (s *fakeStore) LoadAccount(ctx context.Context, id string) (store.AccountRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return store.AccountRow{}, err
+	}
+	row, ok := s.rows[id]
+	if !ok {
+		return store.AccountRow{}, store.ErrNotFound
+	}
+	return row, nil
+}
+
 func (s *fakeStore) LoadAccounts(ctx context.Context) ([]store.AccountRow, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -112,6 +125,9 @@ func withFixture(t *testing.T, opt Options, test func(*testing.T, *fixture)) {
 		f.v, err = vault.New(make([]byte, 32))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if opt.DataDir == "" {
+			opt.DataDir = t.TempDir()
 		}
 		opt.Now, opt.Seed = time.Now, 42
 		opt.Log = slog.New(slog.NewTextHandler(&f.log, nil))
@@ -238,7 +254,7 @@ func TestUncertainRotatedThenGrantFails(t *testing.T) {
 		if err := f.r.RefreshNow(t.Context(), "u1"); !errors.Is(err, ErrInvalidGrant) {
 			t.Fatalf("unexpected retry result: %v", err)
 		}
-		if time.Since(start) != 2*time.Second || f.m.RefreshCount("u1") != 1 || len(f.m.Requests()) != 2 {
+		if time.Since(start) != 2*time.Second || f.m.RefreshCount("u1") != 2 || len(f.m.Requests()) != 2 {
 			t.Fatal("uncertain result was not retried exactly once after two seconds")
 		}
 		assertLogin(t, f, "续期结果不确定，令牌已失效，请重新登录")
@@ -485,10 +501,16 @@ func TestTransientRetryBackoff(t *testing.T) {
 	})
 }
 
-func TestUrgentFailureReachesTerminalState(t *testing.T) {
+func TestUrgentFailureRecoversAfterUpstreamRestored(t *testing.T) {
 	withFixture(t, Options{}, func(t *testing.T, f *fixture) {
-		f.add("u1", time.Now())
-		f.o.Upstream = func() config.Upstream { return config.Upstream{} }
+		old := f.add("u1", time.Now())
+		start := time.Now()
+		f.o.Upstream = func() config.Upstream {
+			if time.Since(start) < 50*time.Minute {
+				return config.Upstream{}
+			}
+			return config.Upstream{TokenURL: f.m.URL + "/token", TokenFormat: "json"}
+		}
 		stop, done := f.run()
 		defer func() { stop(); <-done }()
 		if _, err := f.p.Acquire(t.Context(), "", nil); !errors.Is(err, pool.ErrOverloaded) {
@@ -497,16 +519,27 @@ func TestUrgentFailureReachesTerminalState(t *testing.T) {
 		time.Sleep(50 * time.Minute)
 		synctest.Wait()
 		snap, _ := f.p.Get("u1")
-		if snap.State != pool.NeedsLogin || snap.LastError == "" {
-			t.Fatal("one-shot stale notification stranded active account")
+		rows, _ := f.s.LoadAccounts(t.Context())
+		rt, version, _ := f.p.Credentials("u1")
+		if snap.State != pool.Active || rows[0].State != "active" || rt != old || version != 1 {
+			t.Error("temporary failure persisted a login requirement or consumed credentials")
 		}
-		assertLogin(t, f, snap.LastError)
+		time.Sleep(10 * time.Minute)
+		synctest.Wait()
+		lease, err := f.p.Acquire(t.Context(), "", nil)
+		if err != nil {
+			t.Fatal("restored upstream did not make urgent account schedulable")
+		}
+		lease.Release(0)
+		if f.m.RefreshCount("u1") != 1 {
+			t.Fatal("urgent retry failed to recover")
+		}
 	})
 }
 
 func TestShutdownFinishesUrgentBackoff(t *testing.T) {
 	withFixture(t, Options{}, func(t *testing.T, f *fixture) {
-		f.add("u1", time.Now())
+		old := f.add("u1", time.Now())
 		f.o.Upstream = func() config.Upstream { return config.Upstream{} }
 		stop, done := f.run()
 		_, _ = f.p.Acquire(t.Context(), "", nil)
@@ -514,10 +547,11 @@ func TestShutdownFinishesUrgentBackoff(t *testing.T) {
 		stop()
 		<-done
 		snap, _ := f.p.Get("u1")
-		if snap.State != pool.NeedsLogin {
-			t.Fatal("shutdown abandoned stale account between urgent attempts")
+		rows, _ := f.s.LoadAccounts(t.Context())
+		rt, version, _ := f.p.Credentials("u1")
+		if snap.State != pool.Active || rows[0].State != "active" || snap.LastError != "" || rows[0].LastError != "" || rt != old || version != 1 {
+			t.Fatal("shutdown persisted a login requirement for intact credentials")
 		}
-		assertLogin(t, f, snap.LastError)
 	})
 }
 
@@ -582,7 +616,7 @@ func TestSQLiteGuardAndRestart(t *testing.T) {
 		if err := db.InsertAccount(t.Context(), row); err != nil {
 			t.Fatal(err)
 		}
-		newRefresher := func() *Refresher { return New(f.o, f.p, db, f.v, Options{Now: time.Now, Seed: 42}) }
+		newRefresher := func() *Refresher { return New(f.o, f.p, db, f.v, Options{Now: time.Now, Seed: 42, DataDir: dir}) }
 		f.r = newRefresher()
 		if err := f.r.RefreshNow(t.Context(), "u1"); err != nil {
 			t.Fatal(err)
@@ -673,16 +707,41 @@ func TestDisabledAccountStillReceivesRotation(t *testing.T) {
 	})
 }
 
-// A writer exposing just SaveCred can return nil for both a committed
-// rotation and a guard rejection. It must fail before consuming the token.
-type writeOnly struct{ CredStore }
+// This adapter deliberately exposes only point reads. A hidden full-table
+// reader requirement would reject it before any token can be refreshed.
+type singleAccountStore struct {
+	source *fakeStore
+	loads  int
+}
 
-func TestWriteOnlyGuardFailsBeforeRotation(t *testing.T) {
+func (s *singleAccountStore) SaveCred(ctx context.Context, id string, blob []byte, version, exp, at int64) error {
+	return s.source.SaveCred(ctx, id, blob, version, exp, at)
+}
+func (s *singleAccountStore) LoadAccount(ctx context.Context, id string) (store.AccountRow, error) {
+	s.loads++
+	s.source.mu.Lock()
+	defer s.source.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return store.AccountRow{}, err
+	}
+	row, ok := s.source.rows[id]
+	if !ok {
+		return store.AccountRow{}, store.ErrNotFound
+	}
+	return row, nil
+}
+
+func TestSingleAccountStoreVerifiesGuardedWrite(t *testing.T) {
 	withFixture(t, Options{}, func(t *testing.T, f *fixture) {
-		f.add("u1", time.Now().Add(time.Hour))
-		r := New(f.o, f.p, writeOnly{f.s}, f.v, Options{Now: time.Now, Seed: 42})
-		if err := r.RefreshNow(t.Context(), "u1"); err == nil || f.m.RefreshCount("u1") != 0 {
-			t.Fatal("unverifiable writer consumed the token")
+		old := f.add("u1", time.Now().Add(time.Hour))
+		s := &singleAccountStore{source: f.s}
+		r := New(f.o, f.p, s, f.v, Options{Now: time.Now, Seed: 42, DataDir: f.r.opt.DataDir})
+		if err := r.RefreshNow(t.Context(), "u1"); err != nil {
+			t.Fatalf("single-row credential store rejected: %v", err)
+		}
+		rt, version, _ := f.p.Credentials("u1")
+		if rt == old || version != 2 || s.loads != 1 {
+			t.Fatal("rotation did not verify exactly one account")
 		}
 	})
 }

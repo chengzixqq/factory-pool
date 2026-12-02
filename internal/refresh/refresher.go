@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/rand"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,23 +16,19 @@ import (
 	"factorypool/internal/vault"
 )
 
-// CredStore is the write half of the existing store. For guarded writers New
-// also uses LoadAccounts to verify which credentials committed. A write-only
-// store cannot safely start a rotation.
+// CredStore verifies guarded writes by reading back the same account. Requiring
+// both methods makes incomplete store adapters fail at compile time.
 type CredStore interface {
 	SaveCred(ctx context.Context, id string, cred []byte, version, accessExp, refreshedAt int64) error
+	LoadAccount(ctx context.Context, id string) (store.AccountRow, error)
 }
 
-// The existing SQLite writer acknowledges version-guard no-ops. Its read
-// side is needed to distinguish a committed rotation from a competing import.
-type accountReader interface {
-	LoadAccounts(context.Context) ([]store.AccountRow, error)
-}
 type stateWriter interface {
 	PatchAccount(context.Context, string, store.AccountPatch) error
 }
 
 type Options struct {
+	DataDir     string
 	Concurrency int
 	Rate        float64
 	Lead        time.Duration
@@ -92,7 +89,6 @@ type Refresher struct {
 	o       *OAuth
 	p       *pool.Pool
 	s       CredStore
-	reader  accountReader
 	v       *vault.Vault
 	opt     Options
 	limiter tokenBucket
@@ -103,12 +99,17 @@ type Refresher struct {
 	queue           deadlines
 	entries         map[string]*entry
 	pending         map[*entry]*write
+	counts          map[string]int64
 	paused, stopped bool
+	stop            chan struct{}
 	wake            chan struct{}
 	wg              sync.WaitGroup
 }
 
 func New(o *OAuth, p *pool.Pool, s CredStore, v *vault.Vault, opt Options) *Refresher {
+	if opt.DataDir == "" {
+		opt.DataDir = "./data"
+	}
 	if opt.Now == nil {
 		opt.Now = time.Now
 	}
@@ -121,12 +122,18 @@ func New(o *OAuth, p *pool.Pool, s CredStore, v *vault.Vault, opt Options) *Refr
 	if opt.Rate <= 0 {
 		opt.Rate = 5
 	}
-	reader, _ := s.(accountReader)
 	capacity := float64(opt.Concurrency)
-	return &Refresher{o: o, p: p, s: s, reader: reader, v: v, opt: opt, paused: opt.Paused,
+	return &Refresher{
+		o: o, p: p, s: s, v: v, opt: opt, paused: opt.Paused,
 		limiter: tokenBucket{rate: opt.Rate, capacity: capacity, tokens: capacity, last: opt.Now(), now: opt.Now},
-		slots:   make(chan struct{}, opt.Concurrency), rng: rand.New(rand.NewSource(opt.Seed)),
-		entries: make(map[string]*entry), pending: make(map[*entry]*write), wake: make(chan struct{}, 1)}
+		slots:   make(chan struct{}, opt.Concurrency),
+		rng:     rand.New(rand.NewSource(opt.Seed)),
+		entries: make(map[string]*entry),
+		pending: make(map[*entry]*write),
+		counts:  map[string]int64{"success": 0, "invalid_grant": 0, "uncertain": 0, "persist_failed": 0},
+		wake:    make(chan struct{}, 1),
+		stop:    make(chan struct{}),
+	}
 }
 
 func (r *Refresher) signal() {
@@ -237,6 +244,20 @@ func (r *Refresher) Unpersisted() int {
 	return len(r.pending)
 }
 
+// Counts returns a detached snapshot of observed refresh and persistence results.
+// An uncertain request can also contribute success or invalid_grant after its
+// retry. Persistence failures count each attempt, and a verified pending recovery
+// counts as success.
+func (r *Refresher) Counts() map[string]int64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	counts := make(map[string]int64, len(r.counts))
+	for result, count := range r.counts {
+		counts[result] = count
+	}
+	return counts
+}
+
 func (r *Refresher) startLocked(e *entry, slotReserved bool) *flight {
 	if e.index >= 0 {
 		heap.Remove(&r.queue, e.index)
@@ -247,7 +268,12 @@ func (r *Refresher) startLocked(e *entry, slotReserved bool) *flight {
 	go func() {
 		defer r.wg.Done()
 		if !slotReserved {
-			r.slots <- struct{}{}
+			select {
+			case r.slots <- struct{}{}:
+			case <-r.stop:
+				r.finish(e, f, rotation{err: errStopped})
+				return
+			}
 		}
 		result := r.rotate(e)
 		r.finish(e, f, result)
@@ -291,6 +317,10 @@ func (r *Refresher) dispatch(ctx context.Context) (delay time.Duration, timed bo
 		if delay > 0 {
 			return delay, true
 		}
+		if len(r.pending) > 0 && !e.urgent {
+			r.queueLocked(e, r.opt.Now().Add(5*time.Second))
+			continue
+		}
 		select {
 		case r.slots <- struct{}{}:
 			r.startLocked(e, true)
@@ -317,32 +347,36 @@ func (r *Refresher) Run(ctx context.Context) {
 		case <-r.wake:
 		case <-due:
 		case <-ticker.C:
-			r.retryPending()
+			r.retryPending(ctx)
 		}
 	}
 	// Close admission under the same mutex as WaitGroup.Add.
 	r.mu.Lock()
 	r.stopped = true
+	close(r.stop)
 	r.mu.Unlock()
 	r.wg.Wait()
-	// Stale is a one-shot notification. No queued urgent retry can run
-	// after shutdown, so give any unresolved account a visible final state.
-	r.mu.Lock()
-	var abandoned []string
-	for _, e := range r.entries {
-		if e.urgent && !e.forgotten {
-			abandoned = append(abandoned, e.id)
-		}
-	}
-	r.mu.Unlock()
-	for _, id := range abandoned {
-		r.markLogin(id, "紧急续期未完成，续期器已关闭，请重新登录")
-	}
-	// Never discard the only copy of a rotated credential on orderly shutdown.
+	// Keep already sealed rotations available for startup replay after a
+	// bounded final commit attempt. Caller cancellation never discards pending.
+	shutdown, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	for r.Unpersisted() > 0 {
-		r.retryPending()
-		if r.Unpersisted() > 0 {
-			time.Sleep(5 * time.Second)
+		r.retryPending(shutdown)
+		if r.Unpersisted() == 0 {
+			break
+		}
+		select {
+		case <-shutdown.Done():
+			r.mu.Lock()
+			ids := make([]string, 0, len(r.pending))
+			for e := range r.pending {
+				ids = append(ids, e.id)
+			}
+			r.mu.Unlock()
+			slices.Sort(ids)
+			r.opt.Log.Error("shutdown left credential persistence pending", "account_ids", ids)
+			return
+		case <-time.After(5 * time.Second):
 		}
 	}
 }
@@ -354,6 +388,35 @@ type rotation struct {
 	err     error
 }
 
+var errStopped = errors.New("refresher stopped")
+
+// Recheck after a rate wait because shutdown or another account's persistence
+// failure can occur while this flight is queued.
+func (r *Refresher) rotationBlocked(e *entry) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return errStopped
+	}
+	if r.pending[e] != nil || (len(r.pending) > 0 && !e.urgent) {
+		return errors.New("credential persistence pending")
+	}
+	return nil
+}
+
+func (r *Refresher) request(e *entry, old string) (TokenSet, error) {
+	if err := r.rotationBlocked(e); err != nil {
+		return TokenSet{}, err
+	}
+	if !r.limiter.wait(r.stop) {
+		return TokenSet{}, errStopped
+	}
+	if err := r.rotationBlocked(e); err != nil {
+		return TokenSet{}, err
+	}
+	return r.o.Refresh(context.Background(), old)
+}
+
 func (r *Refresher) rotate(e *entry) rotation {
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
@@ -363,25 +426,21 @@ func (r *Refresher) rotate(e *entry) rotation {
 		result.err = store.ErrNotFound
 		return result
 	}
-	r.mu.Lock()
-	pending := r.pending[e] != nil
-	r.mu.Unlock()
-	if pending {
-		result.err = errors.New("credential persistence pending")
-		return result
-	}
-	if r.reader == nil {
-		result.err = errors.New("credential store cannot verify guarded writes")
-		return result
-	}
-	r.limiter.wait()
-	ctx := context.Background()
-	ts, err := r.o.Refresh(ctx, old)
+	ts, err := r.request(e, old)
 	var uncertain *UncertainError
 	if errors.As(err, &uncertain) {
-		time.Sleep(2 * time.Second)
-		r.limiter.wait()
-		ts, err = r.o.Refresh(ctx, old)
+		r.mu.Lock()
+		r.counts["uncertain"]++
+		r.mu.Unlock()
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case <-r.stop:
+			timer.Stop()
+			result.err = errStopped
+			return result
+		case <-timer.C:
+		}
+		ts, err = r.request(e, old)
 		if errors.Is(err, ErrInvalidGrant) {
 			result.reason = "续期结果不确定，令牌已失效，请重新登录"
 		}
@@ -401,7 +460,7 @@ func (r *Refresher) rotate(e *entry) rotation {
 		return result
 	}
 	w := &write{blob: SealCred(r.v, e.id, ts.Access, ts.Refresh), version: version + 1, exp: ts.Expires, at: r.opt.Now(), previous: old}
-	result.exp, result.err = r.persist(e, w)
+	result.exp, result.err = r.persist(context.Background(), e, w)
 	return result
 }
 
@@ -409,22 +468,20 @@ func (r *Refresher) rotate(e *entry) rotation {
 // handles a retry of an earlier write whose commit outcome was unknown.
 func (r *Refresher) saveVerified(ctx context.Context, id string, w *write) (*write, error) {
 	for {
+		// Reconciliation may replace the generation just before ctx expires.
+		// Preserve that winner on disk before returning it to pending.
+		if err := r.spill(id, w); err != nil {
+			r.opt.Log.Error("could not spill sealed credentials", "account_id", id)
+		}
+		if err := ctx.Err(); err != nil {
+			return w, err
+		}
 		if err := r.s.SaveCred(ctx, id, w.blob, w.version, w.exp.Unix(), w.at.Unix()); err != nil {
 			return w, err
 		}
-		rows, err := r.reader.LoadAccounts(ctx)
+		row, err := r.s.LoadAccount(ctx, id)
 		if err != nil {
 			return w, err
-		}
-		var row *store.AccountRow
-		for i := range rows {
-			if rows[i].ID == id {
-				row = &rows[i]
-				break
-			}
-		}
-		if row == nil {
-			return nil, store.ErrNotFound
 		}
 		if row.CredVersion < w.version {
 			return w, errors.New("credential write unconfirmed")
@@ -456,13 +513,19 @@ func (r *Refresher) saveVerified(ctx context.Context, id string, w *write) (*wri
 }
 
 // persist runs with e.writeMu held. Only a verified write clears pending.
-func (r *Refresher) persist(e *entry, w *write) (time.Time, error) {
-	saved, err := r.saveVerified(context.Background(), e.id, w)
+func (r *Refresher) persist(ctx context.Context, e *entry, w *write) (time.Time, error) {
+	saved, err := r.saveVerified(ctx, e.id, w)
 	if errors.Is(err, store.ErrNotFound) {
+		if err := r.removeSpill(e.id); err != nil {
+			r.opt.Log.Error("could not remove deleted account spill", "account_id", e.id)
+		}
 		r.mu.Lock()
 		delete(r.pending, e)
 		r.mu.Unlock()
 		return time.Time{}, store.ErrNotFound
+	}
+	if err == nil {
+		err = r.removeSpill(e.id)
 	}
 	if err != nil {
 		r.opt.Log.Error("credential persistence pending", "account_id", e.id)
@@ -475,8 +538,10 @@ func (r *Refresher) persist(e *entry, w *write) (time.Time, error) {
 	r.mu.Lock()
 	if err != nil {
 		r.pending[e] = saved
+		r.counts["persist_failed"]++
 	} else {
 		delete(r.pending, e)
+		r.counts["success"]++
 	}
 	r.mu.Unlock()
 	if !r.p.UpdateToken(e.id, a, rt, saved.exp, saved.version) {
@@ -489,7 +554,7 @@ func (r *Refresher) persist(e *entry, w *write) (time.Time, error) {
 	return snap.AccessExp, err
 }
 
-func (r *Refresher) retryPending() {
+func (r *Refresher) retryPending(ctx context.Context) {
 	r.mu.Lock()
 	entries := make([]*entry, 0, len(r.pending))
 	for e := range r.pending {
@@ -497,12 +562,15 @@ func (r *Refresher) retryPending() {
 	}
 	r.mu.Unlock()
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			return
+		}
 		e.writeMu.Lock()
 		r.mu.Lock()
 		w := r.pending[e]
 		r.mu.Unlock()
 		if w != nil {
-			exp, err := r.persist(e, w)
+			exp, err := r.persist(ctx, e, w)
 			r.mu.Lock()
 			if errors.Is(err, store.ErrNotFound) || e.forgotten {
 				r.forgetLocked(e)
@@ -519,6 +587,9 @@ func (r *Refresher) retryPending() {
 
 func (r *Refresher) finish(e *entry, f *flight, result rotation) {
 	r.mu.Lock()
+	if errors.Is(result.err, ErrInvalidGrant) {
+		r.counts["invalid_grant"]++
+	}
 	switch {
 	case e.forgotten || errors.Is(result.err, store.ErrNotFound):
 		r.forgetLocked(e)
@@ -532,9 +603,6 @@ func (r *Refresher) finish(e *entry, f *flight, result rotation) {
 			r.queueLocked(e, r.deadline(result.exp))
 		}
 	default:
-		if result.reason == "" && e.urgent && e.backoff >= 15*time.Minute {
-			result.reason = "紧急续期多次失败，请重新登录"
-		}
 		if result.reason != "" {
 			r.mu.Unlock()
 			r.markLogin(e.id, result.reason)
