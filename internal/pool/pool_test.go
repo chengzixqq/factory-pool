@@ -576,6 +576,7 @@ func TestExpiringTokenSkipped(t *testing.T) {
 		p.Upsert(a)
 		acquire(t, p, "key").Release(0)
 		a.AccessExp = time.Now().Add(30 * time.Second)
+		a.CredVersion++
 		p.Upsert(a)
 		b := accountAt("B", time.Now())
 		b.AccessExp = time.Now().Add(time.Minute)

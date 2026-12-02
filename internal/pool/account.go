@@ -93,7 +93,7 @@ func (p *Pool) Upsert(init AccountInit) {
 	var refreshes []string
 	p.mu.Lock()
 	a := p.accounts[init.ID]
-	var changed bool
+	var changed, stale bool
 	if a == nil {
 		// Pay for free-slice growth at admission. Release must never copy
 		// thousands of pointers to make room for a returning account.
@@ -101,11 +101,18 @@ func (p *Pool) Upsert(init AccountInit) {
 		a = &account{}
 		p.accounts[init.ID] = a
 	} else {
+		// Metadata updates can race with credential rotation. Retain the
+		// current generation unless the incoming version strictly advances it.
+		if init.CredVersion <= a.CredVersion {
+			init.AccessToken, init.RefreshToken = a.AccessToken, a.RefreshToken
+			init.AccessExp, init.RefreshedAt = a.AccessExp, a.RefreshedAt
+			init.CredVersion, stale = a.CredVersion, a.stale
+		}
 		changed = a.State != init.State || !a.CooldownUntil.Equal(init.CooldownUntil) || a.LastError != init.LastError
 		p.counts[a.State]--
 		p.forgetIdentity(a)
 	}
-	a.AccountInit, a.stale, a.fails429 = init, false, 0
+	a.AccountInit, a.stale, a.fails429 = init, stale, 0
 	p.counts[a.State]++
 	if a.Identity != "" {
 		p.byIdentity[a.Identity] = a.ID
