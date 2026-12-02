@@ -215,7 +215,10 @@ async function loadTab(name) {
     const group = name === "usage" ? $("#usage-group").value : "";
     const [data, members] = await Promise.all([
       api(panel.path()),
-      group === "member" ? api("/members") : [],
+      group === "member" ? api("/members").catch((error) => {
+        if (error.name === "AbortError") throw error;
+        return null;
+      }) : [],
     ]);
     if (revisions[name] !== revision) return;
     // Deleting the final item on a page can move the last page backwards.
@@ -224,8 +227,8 @@ async function loadTab(name) {
       await loadTab(name);
       return;
     }
-    status.textContent = "";
-    panel.render(data, members, group);
+    status.textContent = members === null ? "成员名称加载失败，已显示 ID" : "";
+    panel.render(data, members ?? [], group);
     loaded[name] = true;
     if (fields) fields.disabled = false;
   } catch (error) {
