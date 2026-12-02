@@ -40,7 +40,7 @@
   | 监听地址 | `127.0.0.1:8080` |
 
 - **SQLite pragma**：`journal_mode=WAL`、`synchronous=FULL`、`foreign_keys=ON`、`busy_timeout=5000`。数据库文件、`master.key` 和 `admin.token` 的权限都是 0600。
-- **提交**：每个任务至少提交一次。提交信息用英文，并以 `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>` 结尾。
+- **提交**：每个任务至少提交一次。提交信息用英文，并以 `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>` 结尾（按会话当时的署名规则；本分支全部提交均为此值）。
 
 ## Review Focus
 
@@ -138,7 +138,9 @@ docs/upstream.md                  核实过的上游参数及出处（Task 15）
 | `QuotaPatterns` | `quota_patterns` | 默认 `["quota","usage limit","insufficient credit"]`，匹配时不区分大小写 |
 | `QuotaCooldown` | `quota_cooldown` | 写成时长字符串，默认 `"1h"` |
 
-`Validate`：每个 URL 要么为空，要么是 http(s) 绝对地址；`TokenFormat` 只能是 `json` 或 `form`；`StaticHeaders` 里不能出现 `authorization`、`x-api-key`、`host`、`content-length`。
+`Validate`：`MessagesURL` 必须非空且是 http(s) 绝对地址；其余四个 URL 要么为空，要么是 http(s) 绝对地址；`QuotaCooldown` 必须能被 `time.ParseDuration` 解析且严格大于 0；`TokenFormat` 只能是 `json` 或 `form`；`StaticHeaders` 里不能出现 `authorization`、`x-api-key`、`host`、`content-length`。
+
+> 执行期裁定 T1-c（已实现）：`MessagesURL` 和 `QuotaCooldown` 的强制要求是在 Task 1 审查后加的。`Validate` 是管理员在线改上游配置时唯一的守门人，空的 `MessagesURL` 会让网关一个请求都发不出去，无法解析的 `QuotaCooldown` 会让额度耗尽的账号被反复命中。后续任务不要把这两条放宽回去。
 
 - [ ] **Step 1: 写失败测试。**
 
@@ -266,8 +268,9 @@ func (p *Pool) SetDisabled(id string, b bool)
 func (p *Pool) SetCap(id string, cap int)   // cap 为 0 表示使用 DefaultCap
 func (p *Pool) Acquire(ctx, stickyKey string, exclude []string) (*Lease, error)
 func (l *Lease) Release(tokens int64)       // 可以重复调用，只生效一次
-func (p *Pool) Report(id string, o Outcome)
-func (p *Pool) UpdateToken(id, access, refresh string, exp time.Time, version int64) bool // 账号已删除时返回 false
+func (p *Pool) Report(id string, o Outcome)   // 无租约的调用方用它，按当前凭据版本处理
+func (l *Lease) Report(o Outcome)             // 有租约时必须用它（裁定 T3-c）
+func (p *Pool) UpdateToken(id, access, refresh string, exp time.Time, version int64) bool // 仅当账号不存在时返回 false
 func (p *Pool) Credentials(id string) (refresh string, version int64, ok bool)
 func (p *Pool) MarkNeedsLogin(id, reason string)
 func (p *Pool) FindByIdentity(identity string) (id string, ok bool)
@@ -646,6 +649,8 @@ func (r *Registry) WriteText(w io.Writer)
 
 | 上游结果 | 处理 |
 |---|---|
+> 执行期裁定 T3-c（已实现）：下表的 `Report(...)` 一律指 **`lease.Report(...)`**，不是 `p.Report(id, ...)`。租约会带上签发时的凭据版本，让池子忽略旧令牌带来的迟到 401/403。用错方法会让「兄弟请求的迟到 401 把刚续期成功的账号打成 NeedsLogin」这个缺陷复活——默认单账号并发是 2，正常运行就会触发。
+
 | 连接错误，且还没写出任何字节 | `Report(Network)`，换号 |
 | 401 / 403 | `Report(Unauthorized / Forbidden)`，换号 |
 | 429，且响应体命中 `QuotaPatterns` | `Report(Quota, RetryAfter)`，换号 |
@@ -740,6 +745,7 @@ func (a *API) Import(ctx, text string) []ImportResult
 3. **确定身份和名称。**
    - 身份：JWT 的 `sub`；没有 `sub` 时用 `"fp:"+Digest(原令牌)[:16]`。
    - 名称：依次取 `name`、`email`、`"account-"+id[:8]`。
+   - **账号 ID 必须是 32 个小写十六进制字符**（16 字节随机数的 hex 编码），由单一函数生成，并配一个测试断言生成的 ID 能通过 `refresh.pendingPath` 的校验（执行期裁定 T5-g）。原因：续期器用账号 ID 作为未落库凭据的溢出文件名。含 `/` 的 ID（标准 base64 约 28% 命中）拿不到溢出文件保护，崩溃或强杀会丢掉这一代凭据、账号只能重新登录；超长或含 NUL 的 ID 还会让该账号的凭据永久挂起。十六进制同时消除大小写不敏感文件系统上的 ID 冲突。不要用标准 base64、不要用可由用户输入决定的 ID。
 4. **身份已存在**（`FindByIdentity` 命中）：
    - 在原 `id` 上 `SaveCred(version+1)`，然后 `PatchAccount(State=active, LastError="")`。
    - 调用 `pool.Upsert`，传入新凭据并把 `State` 设为 Active。
@@ -767,7 +773,7 @@ func (a *API) Import(ctx, text string) []ImportResult
 | `GET` / `POST` / `PATCH` / `DELETE` `/admin/api/members[/{id}]` | 只有 POST 的响应包含明文密钥 `key` |
 | `GET /admin/api/usage?group_by=&from=&to=` | 用量查询 |
 | `GET` / `PUT /admin/api/models` | `PUT` 整表替换后立即生效 |
-| `GET` / `PUT /admin/api/upstream` | `PUT` 前先 `Validate`，通过后存入 settings 的 `upstream` 键，并立即生效 |
+| `GET` / `PUT /admin/api/upstream` | `PUT` 前先 `Validate`，通过后存入 settings 的 `upstream` 键，并立即生效。**反序列化必须以 `DefaultUpstream()` 为底**，不能解进零值 `Upstream{}`——否则请求里省略 `messages_url` 或 `quota_cooldown` 会被裁定 T1-c 的校验拒掉 |
 | `POST /admin/api/refresh/resume` | 恢复续期 |
 | `GET /admin/api/audit?limit=` | 审计日志 |
 | `GET /metrics` | 需要管理员令牌。指标包括 `fp_accounts{state}`、`fp_inflight`、`fp_queue_waiting`、`fp_refresh_total{result}`、`fp_unpersisted_tokens`，以及 Task 8 的指标 |
@@ -860,10 +866,10 @@ func (a *App) SafeMode() bool
 ```
 
 **`New` 的步骤：**
-1. `store.Open(DataDir)`。
+1. `store.Open(DataDir)`。它负责 `MkdirAll(DataDir)`，必须排在第 2 步之前：`vault.LoadOrCreateKey` 要求父目录已经存在。
 2. 加载主密钥：设置了 `FP_MASTER_KEY` 就用它，否则用 `DataDir/master.key` 文件。
 3. 加载管理员令牌：设置了 `FP_ADMIN_TOKEN` 就用它；否则读取 `DataDir/admin.token`，文件不存在时生成一个，权限 0600，并在日志里提示文件路径（不打印令牌本身）。内存中只保留摘要。
-4. 读取上游配置：从 settings 的 `upstream` 键读取，没有就写入 `DefaultUpstream()`。
+4. 读取上游配置：从 settings 的 `upstream` 键读取，没有就写入 `DefaultUpstream()`。**读到的 JSON 必须反序列化到 `DefaultUpstream()` 之上**，不能解进零值 `Upstream{}`，这样早期存下的、缺字段的配置仍能通过裁定 T1-c 的校验。
 5. 加载模型映射和成员。
 6. 加载账号：逐个 `OpenCred`，然后 `pool.Upsert`。解密失败的账号标记为 NeedsLogin，`LastError` 设为 `"凭据无法解密"`。
 7. 如果 meta 中 `backup_snapshot=="1"`，进入安全模式：创建 `Refresher` 时传入 `Paused=true`。`Resume` 先 `SetMeta("backup_snapshot","")`，再调用 `Refresher.Resume()`。
