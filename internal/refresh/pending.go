@@ -61,7 +61,8 @@ func (r *Refresher) spill(id string, w *write) error {
 func (r *Refresher) removeSpill(id string) error {
 	path, err := r.pendingPath(id)
 	if err != nil {
-		return err
+		// An ID rejected by pendingPath could never have been spilled.
+		return nil
 	}
 	if err := os.Remove(path); err != nil {
 		if errors.Is(err, os.ErrNotExist) {

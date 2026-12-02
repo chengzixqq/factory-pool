@@ -18,6 +18,58 @@ import (
 	"factorypool/internal/store"
 )
 
+func TestPendingPathRejectsInvalidAccountIDs(t *testing.T) {
+	r := &Refresher{opt: Options{DataDir: t.TempDir()}}
+	for _, id := range []string{"a/b", "..", "."} {
+		if _, err := r.pendingPath(id); err == nil {
+			t.Errorf("pendingPath(%q) accepted an invalid filename", id)
+		}
+	}
+}
+
+func TestRefreshPersistsWhenAccountIDCannotBeSpilled(t *testing.T) {
+	withFixture(t, Options{}, func(t *testing.T, f *fixture) {
+		const id = "a/b"
+		exp := time.Now().Add(time.Hour)
+		old := f.add(id, exp)
+		db, err := store.Open(f.r.opt.DataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := db.Close(); err != nil {
+				t.Error(err)
+			}
+		}()
+		row := store.AccountRow{
+			ID: id, Identity: id, State: "active", Concurrency: 1,
+			Cred: SealCred(f.v, id, "old access", old), CredVersion: 1, AccessExp: exp.Unix(),
+		}
+		if err := db.InsertAccount(t.Context(), row); err != nil {
+			t.Fatal(err)
+		}
+		f.r.s = db
+
+		if err := f.r.RefreshNow(t.Context(), id); err != nil {
+			t.Error("RefreshNow returned an error, want nil")
+		}
+		if got := f.r.Unpersisted(); got != 0 {
+			t.Errorf("Unpersisted() = %d, want 0", got)
+		}
+		saved, err := db.LoadAccount(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.CredVersion != 2 {
+			t.Errorf("stored credential version = %d, want 2", saved.CredVersion)
+		}
+		a, rt, err := OpenCred(f.v, id, saved.Cred)
+		if err != nil || a == "" || a == "old access" || rt == "" || rt == old {
+			t.Error("SQLite row did not contain the rotated credentials")
+		}
+	})
+}
+
 // Dropping the spill, writing plaintext, or removing it before a verified
 // commit loses the only usable refresh credential during a store outage.
 func TestPendingCredentialsSpilledBeforeDatabaseWrite(t *testing.T) {
