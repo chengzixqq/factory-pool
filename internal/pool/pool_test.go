@@ -314,6 +314,61 @@ func TestExcludeSkipsTried(t *testing.T) {
 	})
 }
 
+func TestCancelWaiterRechecksHandoffWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		o := testOptions()
+		o.DefaultCap, o.QueueMax, o.QueueWait = 1, 9, 30*time.Second
+		p := New(o)
+		p.Upsert(accountAt("A", time.Now()))
+		p.Upsert(accountAt("B", time.Now()))
+		busyA := acquire(t, p, "", "B")
+		defer busyA.Release(0)
+		busyB := acquire(t, p, "", "A")
+		defer busyB.Release(0)
+
+		ctx, cancelAll := context.WithCancel(t.Context())
+		defer cancelAll()
+		thirdCtx, cancelThird := context.WithCancel(ctx)
+		defer cancelThird()
+		var blocked [8]<-chan acquireResult
+		for i := range blocked {
+			waitCtx := ctx
+			if i == 2 {
+				waitCtx = thirdCtx
+			}
+			blocked[i] = queued(t, p, waitCtx, i+1, "A")
+		}
+		next := queued(t, p, ctx, 9)
+
+		time.Sleep(8 * time.Second)
+		busyA.Release(0)
+		synctest.Wait()
+		if s := p.Stats(); s.Waiting != 9 || s.Inflight != 1 {
+			t.Fatalf("handoff reached beyond the first eight waiters: %+v", s)
+		}
+		cancelThird()
+		if r := <-blocked[2]; r.l != nil || !errors.Is(r.err, context.Canceled) {
+			t.Fatalf("third waiter cancellation: lease=%v error=%v", r.l, r.err)
+		}
+		lease := handed(t, next)
+		defer lease.Release(0)
+		if lease.AccountID != "A" {
+			t.Fatalf("ninth waiter received %q, want A", lease.AccountID)
+		}
+		if s := p.Stats(); s.Waiting != 7 || s.Inflight != 2 {
+			t.Fatalf("handoff after non-head cancellation: %+v", s)
+		}
+
+		cancelAll()
+		synctest.Wait()
+		lease.Release(0)
+		busyB.Release(0)
+		if s := p.Stats(); s.Waiting != 0 || s.Inflight != 0 {
+			t.Fatalf("waiter cancellation leaked a reservation: %+v", s)
+		}
+	})
+}
+
 func TestReport429Backoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := New(testOptions())
@@ -388,7 +443,10 @@ func TestReport401(t *testing.T) {
 
 func TestLeaseReportIgnoresOldCredentialFailures(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := New(testOptions())
+		o := testOptions()
+		var refreshes []string
+		o.OnNeedsRefresh = func(id string) { refreshes = append(refreshes, id) }
+		p := New(o)
 		a := accountAt("A", time.Now())
 		p.Upsert(a)
 		first, late := acquire(t, p, ""), acquire(t, p, "")
@@ -396,6 +454,9 @@ func TestLeaseReportIgnoresOldCredentialFailures(t *testing.T) {
 		first.Report(Outcome{Kind: Unauthorized, Message: "401"})
 		if s := snapshot(t, p, "A"); s.State != Active {
 			t.Fatalf("first unauthorized report changed active state: %+v", s)
+		}
+		if len(refreshes) != 1 || refreshes[0] != "A" {
+			t.Fatalf("current-token 401 refresh notifications = %v, want [A]", refreshes)
 		}
 		if !p.UpdateToken("A", "fresh-access", "fresh-refresh", time.Now().Add(time.Hour), 2) {
 			t.Fatal("successful refresh was rejected")
@@ -411,6 +472,24 @@ func TestLeaseReportIgnoresOldCredentialFailures(t *testing.T) {
 		}
 		first.Release(0)
 		late.Release(0)
+
+		current := acquire(t, p, "")
+		if current.AccessToken != "fresh-access" {
+			t.Fatalf("new lease has access token %q, want fresh-access", current.AccessToken)
+		}
+		current.Report(Outcome{Kind: Unauthorized, Message: "fresh 401"})
+		if s := snapshot(t, p, "A"); s.State != NeedsLogin || s.LastError != "fresh 401" {
+			t.Fatalf("current-token 401 after refresh: %+v", s)
+		}
+		current.Release(0)
+
+		p.Upsert(accountAt("B", time.Now()))
+		current = acquire(t, p, "")
+		current.Report(Outcome{Kind: Forbidden, Message: "current 403"})
+		if s := snapshot(t, p, "B"); s.State != NeedsLogin || s.LastError != "current 403" {
+			t.Fatalf("current-token 403: %+v", s)
+		}
+		current.Release(0)
 	})
 }
 

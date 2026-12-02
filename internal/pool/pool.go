@@ -269,16 +269,13 @@ func (p *Pool) Acquire(ctx context.Context, stickyKey string, exclude []string) 
 	// A committed handoff wins a race with cancellation. Its lease must be
 	// returned so its slot can eventually be released.
 	l := w.lease
-	passTurn := l != nil || w.element == p.waiters.Front()
 	if l != nil {
 		err = nil
 	} else {
 		p.waiters.Remove(w.element)
 		w.element = nil
 	}
-	if passTurn {
-		p.serveHead(nil, now, &refreshes)
-	}
+	p.serveHead(nil, now, &refreshes)
 	p.mu.Unlock()
 	p.notifyRefresh(refreshes)
 	return l, err
