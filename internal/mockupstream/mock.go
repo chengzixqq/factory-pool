@@ -62,6 +62,7 @@ type Server struct {
 	ttl    time.Duration
 
 	refresh  map[string]string
+	consumed map[string]string
 	access   map[string]accessGrant
 	devices  map[string]deviceGrant
 	scripts  map[string]Behavior
@@ -72,13 +73,14 @@ type Server struct {
 
 func New() *Server {
 	s := &Server{
-		ttl:     8 * time.Hour,
-		refresh: make(map[string]string),
-		access:  make(map[string]accessGrant),
-		devices: make(map[string]deviceGrant),
-		scripts: make(map[string]Behavior),
-		drops:   make(map[string]int),
-		counts:  make(map[string]int),
+		ttl:      8 * time.Hour,
+		refresh:  make(map[string]string),
+		consumed: make(map[string]string),
+		access:   make(map[string]accessGrant),
+		devices:  make(map[string]deviceGrant),
+		scripts:  make(map[string]Behavior),
+		drops:    make(map[string]int),
+		counts:   make(map[string]int),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
@@ -121,7 +123,8 @@ func (s *Server) DropAfterRotate(identity string, n int) {
 	s.drops[identity] = n
 }
 
-// RefreshCount counts completed refresh-token rotations, including dropped responses.
+// RefreshCount counts token requests for an identity, including reused tokens
+// and dropped responses. Unknown credentials cannot be attributed to an identity.
 func (s *Server) RefreshCount(identity string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -185,6 +188,10 @@ func (s *Server) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		canceled = s.messages(w, r, body, identity)
 	case "POST /v1/messages/count_tokens":
+		if !authorized {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]int{"input_tokens": 42})
 	case "GET /models":
 		if !authorized {
@@ -242,19 +249,28 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request, body []byte, inde
 		var ok bool
 		identity, ok = s.refresh[request.RefreshToken]
 		if !ok {
+			if owner, known := s.consumed[request.RefreshToken]; known {
+				identity = owner
+				s.counts[identity]++
+			}
 			tokenError = "invalid_grant"
 			break
 		}
-		// Consumption, replacement and accounting are one atomic operation.
+		// Attribute every request before atomically consuming and replacing.
+		s.counts[identity]++
+		s.consumed[request.RefreshToken] = identity
 		delete(s.refresh, request.RefreshToken)
 		response = s.issueTokensLocked(identity)
-		s.counts[identity]++
 		if s.drops[identity] > 0 {
 			s.drops[identity]--
 			drop = true
 		}
 	case "urn:ietf:params:oauth:grant-type:device_code":
 		grant, ok := s.devices[request.DeviceCode]
+		if ok && grant.approved {
+			identity = grant.identity
+			s.counts[identity]++
+		}
 		switch {
 		case !ok:
 			tokenError = "invalid_grant"
@@ -291,7 +307,8 @@ func (s *Server) issueTokensLocked(identity string) tokenResponse {
 		Sub   string `json:"sub"`
 		Email string `json:"email"`
 		Exp   int64  `json:"exp"`
-	}{identity, identity, expires})
+		JTI   string `json:"jti"`
+	}{identity, identity + "@mock.test", expires, rand.Text()})
 	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
 	access := header + "." + base64.RawURLEncoding.EncodeToString(claims) + "."
 	refresh := rand.Text()
@@ -316,7 +333,7 @@ func (s *Server) device(w http.ResponseWriter) {
 func (s *Server) messages(w http.ResponseWriter, r *http.Request, body []byte, identity string) bool {
 	var request struct {
 		Model  string `json:"model"`
-		Stream *bool  `json:"stream"`
+		Stream bool   `json:"stream"`
 	}
 	if err := json.Unmarshal(body, &request); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
@@ -346,7 +363,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, body []byte, i
 		_, err := io.WriteString(w, b.Body)
 		return err != nil
 	}
-	if request.Stream != nil && !*request.Stream {
+	if !request.Stream {
 		writeJSON(w, b.Status, message(request.Model))
 		return false
 	}
