@@ -61,10 +61,10 @@ Compose 将 `FP_BACKUP_DIR` 设为 `/backup`。服务默认每 15 分钟生成�
 
 **从数据卷取出 `master.key` 并与数据库备份分开保存。** 它是 32 字节的二进制文件，需按文件复制，不能当文本复制粘贴。恢复账号凭据时需要备份对应的原始密钥。备份失败时只记录 `database backup or retention failed` 日志，首次启动 15 分钟后应确认备份目录里已有快照文件。
 
-1. 在旧宿主机查找项目名，然后在旧项目目录核对目标项目的容器。将 `<旧项目名>` 替换为 `docker compose ls` 显示的实际项目名。
+1. 在旧宿主机查找项目名，然后在旧项目目录核对目标项目的容器。将 `<旧项目名>` 替换为 `docker compose ls --all` 显示的实际项目名。
 
    ```sh
-   docker compose ls
+   docker compose ls --all
    docker compose -p '<旧项目名>' ps --all
    ```
 
@@ -73,7 +73,7 @@ Compose 将 `FP_BACKUP_DIR` 设为 `/backup`。服务默认每 15 分钟生成�
    ```sh
    docker compose -p '<旧项目名>' stop factory-pool && \
    docker compose -p '<旧项目名>' ps --all && \
-   docker ps --filter label=com.docker.compose.service=factory-pool
+   docker ps -q --filter label=com.docker.compose.service=factory-pool
    ```
 
    Compose 配置了 `restart: unless-stopped`，旧宿主机恢复供电后可能自动拉起旧容器。旧机不可达时，必须通过带外管理或本地操作先停容器再恢复网络，或始终保持隔离。不要使用 `docker compose down -v`，它会删除数据卷。
@@ -108,6 +108,15 @@ Compose 将 `FP_BACKUP_DIR` 设为 `/backup`。服务默认每 15 分钟生成�
 `stop_grace_period: 100s` 覆盖默认 `FP_SHUTDOWN_GRACE=30s` 的 HTTP 请求排空，以及之后在途续期最多 30 秒和最终落库最多 30 秒，并留出余量。脱离请求取消的在途导入也需要完成续期和落库。Compose 使用 `restart: unless-stopped`。
 
 流式请求在默认 30 秒排空期限内仍未结束时，HTTP `Shutdown` 会超时，日志包含 `context deadline exceeded`，进程以状态码 1 退出。关闭时若日志报告 `async writes during close`，丢弃关闭期的异步写也可能导致非零退出。这些都是已知的关闭行为。
+
+### 需重新登录的处理
+
+账号显示「需重新登录」时，按原因处理。
+
+- 原因是 `upstream 401` 或 `upstream 403` 时，表示上游在真实请求中拒绝了这个凭据，需要重新登录 Droid 并重新导入账号。手动「续期」不会恢复这类账号。
+- 原因是「刷新令牌已失效」「续期结果不确定，令牌已失效，请重新登录」这类由续期器置位的原因时，可以通过手动「续期」恢复，修好上游配置后点一次即可。
+
+`static_headers` 配错会导致上游返回 403，可能一次性把多个账号标成「需重新登录」。首次部署、`docs/upstream.md` 尚未提供、正在试参数的阶段，要特别注意核对固定请求头配置。
 
 ## 上游参数
 

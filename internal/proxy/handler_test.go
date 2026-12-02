@@ -1089,3 +1089,72 @@ func TestStoppedReaderReleasesLeaseWithoutPenalty(t *testing.T) {
 		t.Fatalf("lease or account state: %+v %+v", p.Stats(), snap)
 	}
 }
+
+func TestNonStreamingStoppedReaderReleasesLeaseWithoutPenalty(t *testing.T) {
+	body := `{"content":[{"type":"text","text":"` + strings.Repeat("x", 16<<20) + `"}],"usage":{"input_tokens":7,"output_tokens":11}}`
+	upstreamSent := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(upstreamSent)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	defer upstream.Close()
+	p := pool.New(pool.Options{DefaultCap: 1})
+	p.Upsert(pool.AccountInit{ID: "socket", State: pool.Active, AccessToken: "access", AccessExp: time.Now().Add(time.Hour)})
+	up := config.DefaultUpstream()
+	up.MessagesURL = upstream.URL
+	usage := &usageCollector{}
+	d := Deps{
+		Pool: p, Members: NewMembers([]store.MemberRow{memberRow()}),
+		Models:   func() *ModelMap { return NewModelMap([]store.ModelRow{{Alias: "alias", Upstream: "model"}}) },
+		Upstream: func() config.Upstream { return up }, HTTP: &http.Client{},
+		Cfg:     config.Config{BodyLimit: 1 << 20, FirstByteTimeout: 5 * time.Second},
+		Metrics: metrics.NewRegistry(), Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Usage: usage,
+	}
+	done := make(chan struct{})
+	handler := NewHandler(d)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(done)
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	conn, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.(*net.TCPConn).SetReadBuffer(1024); err != nil {
+		t.Fatal(err)
+	}
+	request := `{"model":"alias","stream":false,"messages":[{"role":"user","content":"hello"}]}`
+	_, err = fmt.Fprintf(conn, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer %s\r\nContent-Length: %d\r\n\r\n%s", memberKey, len(request), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-upstreamSent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream response did not finish")
+	}
+	if p.Stats().Inflight != 1 {
+		t.Fatal("request did not hold a lease while the client stopped reading")
+	}
+	select {
+	case <-done:
+	case <-time.After(downstreamWriteTimeout + 5*time.Second):
+		t.Fatal("non-streaming stopped reader did not release its lease")
+	}
+	snap, _ := p.Get("socket")
+	if p.Stats().Inflight != 0 || snap.State != pool.Active || snap.LastError != "" {
+		t.Fatalf("lease or account state: %+v %+v", p.Stats(), snap)
+	}
+	rows := usage.records()
+	if len(rows) != 1 || rows[0].Status != "canceled" || rows[0].HTTPStatus != 200 || rows[0].Input != 7 || rows[0].Output != 11 {
+		t.Fatalf("stopped reader usage = %+v", rows)
+	}
+	lease, err := p.Acquire(t.Context(), "", nil)
+	if err != nil {
+		t.Fatalf("account unavailable after stopped reader: %v", err)
+	}
+	lease.Release(0)
+}

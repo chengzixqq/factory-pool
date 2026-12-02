@@ -709,3 +709,57 @@ func TestLegacyDisabledRefreshFailureRetainsLoginRequirement(t *testing.T) {
 		t.Fatalf("legacy failure after refresh and enable = %s", snap.State)
 	}
 }
+
+func TestDisabledAccountLegacyReasonsAcrossRestart(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		want   pool.State
+	}{
+		{"upstream 401", pool.Active},
+		{"upstream 403", pool.Active},
+		{"账号已移出续期队列", pool.NeedsLogin},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			cfg := testConfig(t)
+			s, err := store.Open(cfg.DataDir)
+			check(t, err)
+			v, err := vault.New(make([]byte, 32))
+			check(t, err)
+			check(t, s.InsertAccount(t.Context(), store.AccountRow{
+				ID: "healthy", Identity: "healthy", State: "active", LastError: tc.reason,
+				Cred: refresh.SealCred(v, "healthy", "access", "refresh"), CredVersion: 1,
+				AccessExp: time.Now().Add(time.Hour).Unix(),
+			}))
+			check(t, s.Close())
+			a := openApp(t, cfg)
+			request(t, a, "POST", "/admin/api/accounts/healthy/disable", cfg.AdminToken, "", 200)
+			check(t, a.pool.WaitStateChanges(t.Context()))
+			row, err := a.store.LoadAccount(t.Context(), "healthy")
+			check(t, err)
+			if row.State != "disabled" || row.LastError != tc.reason {
+				t.Fatalf("disabled state = %s, reason = %q", row.State, row.LastError)
+			}
+			check(t, a.store.Close())
+
+			restarted := openApp(t, cfg)
+			request(t, restarted, "POST", "/admin/api/accounts/healthy/enable", cfg.AdminToken, "", 200)
+			snap, _ := restarted.pool.Get("healthy")
+			if snap.State != tc.want {
+				t.Fatalf("state after restart and enable = %s, want %s (reason %q)", snap.State, tc.want, snap.LastError)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			lease, err := restarted.pool.Acquire(ctx, "", nil)
+			if err != nil {
+				if tc.want == pool.Active {
+					t.Fatalf("healthy account unavailable after restart and enable: %v", err)
+				}
+				return
+			}
+			defer lease.Release(0)
+			if tc.want != pool.Active || lease.AccountID != "healthy" {
+				t.Fatalf("unexpected lease after restart and enable for %q", tc.reason)
+			}
+		})
+	}
+}

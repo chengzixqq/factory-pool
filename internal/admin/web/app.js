@@ -103,7 +103,18 @@ async function api(path, method = "GET", body) {
       502: "上游请求失败，请检查上游配置及账号状态。",
       503: "服务暂时不可用，请稍后重试。",
     };
-    throw new Error(messages[response.status] || `请求失败（HTTP ${response.status}），请稍后重试。`);
+    let message = messages[response.status] || `请求失败（HTTP ${response.status}），请稍后重试。`;
+    if (response.status === 400 || response.status === 409) {
+      let data;
+      try {
+        data = await response.json();
+      } catch (error) {
+        if (error.name === "AbortError") throw error;
+      }
+      if (currentSession !== session) throw new DOMException("", "AbortError");
+      if (typeof data?.error === "string" && data.error) message = data.error;
+    }
+    throw new Error(message);
   }
   let data;
   try {

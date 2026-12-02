@@ -253,7 +253,7 @@ func (a *App) loadAccount(v *vault.Vault, row store.AccountRow) bool {
 		state, row.LastError = pool.NeedsLogin, "凭据无法解密"
 	}
 	legacyLogin := row.State == "disabled" && (pool.Snapshot{State: pool.NeedsLogin, LastError: row.LastError}).RefreshLoginRequired()
-	if row.State == "disabled" && (row.LastError == "upstream 401" || row.LastError == "upstream 403" || row.LastError == "账号已移出续期队列") {
+	if row.State == "disabled" && row.LastError == "账号已移出续期队列" {
 		legacyLogin = true
 	}
 	a.pool.Upsert(pool.AccountInit{

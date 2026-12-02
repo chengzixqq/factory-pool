@@ -333,6 +333,12 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, rewritten Rewr
 	} else {
 		result.status = "client_error"
 	}
+	controller := http.NewResponseController(w)
+	defer controller.SetWriteDeadline(time.Time{})
+	if err := controller.SetWriteDeadline(time.Now().Add(downstreamWriteTimeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		result.status = "canceled"
+		return result
+	}
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(result.code)
 	if _, err := w.Write(body); err != nil {
