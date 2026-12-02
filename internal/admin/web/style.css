@@ -62,7 +62,7 @@ nav button[aria-current="page"] { background: #e0ebfc; color: #164d9f; border-co
 .login button { margin-top: 8px; }
 .muted, .detail { color: #5c6c7d; }
 .detail { font-size: 12px; overflow-wrap: anywhere; max-width: 290px; margin-top: 3px; }
-#notice { padding: 10px 14px; background: #e6f2ec; border: 1px solid #abcfbb; border-radius: 5px; color: #246145; overflow-wrap: anywhere; }
+#notice { position: sticky; top: 0; z-index: 1; padding: 10px 14px; background: #e6f2ec; border: 1px solid #abcfbb; border-radius: 5px; color: #246145; overflow-wrap: anywhere; }
 .error, .error-text { color: #ab2828; }
 #notice.error { color: #ab2828; background: #fff0ef; border-color: #e0b2ae; }
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; }

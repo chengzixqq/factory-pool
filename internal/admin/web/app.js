@@ -3,6 +3,7 @@
 const $ = (selector) => document.querySelector(selector);
 const tokenStorageKey = "factorypool.adminToken";
 const pageSize = 50;
+const usageRowLimit = 200;
 let token = "";
 let session = new AbortController();
 let activeTab = "overview";
@@ -211,7 +212,11 @@ async function loadTab(name) {
   if (fields) fields.disabled = true;
   if (name === "accounts") updatePager();
   try {
-    const data = await api(panel.path());
+    const group = name === "usage" ? $("#usage-group").value : "";
+    const [data, members] = await Promise.all([
+      api(panel.path()),
+      group === "member" ? api("/members") : [],
+    ]);
     if (revisions[name] !== revision) return;
     // Deleting the final item on a page can move the last page backwards.
     if (name === "accounts" && accountOffset > 0 && accountOffset >= data.total) {
@@ -219,9 +224,9 @@ async function loadTab(name) {
       await loadTab(name);
       return;
     }
-    panel.render(data);
-    loaded[name] = true;
     status.textContent = "";
+    panel.render(data, members, group);
+    loaded[name] = true;
     if (fields) fields.disabled = false;
   } catch (error) {
     if (error.name === "AbortError" || revisions[name] !== revision) return;
@@ -282,8 +287,13 @@ function renderAccounts(data) {
     const controls = node("fieldset", undefined, "actions");
     const path = `/accounts/${encodeURIComponent(account.id)}`;
     const change = async (method, suffix, payload, message) => {
-      await api(path + suffix, method, payload);
-      notice(message);
+      try {
+        await api(path + suffix, method, payload);
+        notice(message);
+      } catch (error) {
+        if (error.name === "AbortError") throw error;
+        notice(error.message, true);
+      }
       await Promise.all([loadTab("accounts"), loadTab("overview")]);
     };
     const disabled = account.state === "disabled";
@@ -355,12 +365,21 @@ function renderMembers(items) {
   if (!items.length) emptyRow(body, 6, "暂无成员密钥。");
 }
 
-function renderUsage(items) {
+function renderUsage(items, members, group) {
   const body = $("#usage-body");
   body.replaceChildren();
-  for (const item of items) {
+  const memberNames = new Map(members.map((member) => [member.id, `${member.name || member.id}（${member.prefix}）`]));
+  let rows = items;
+  if (group === "account") {
+    rows = [...items].sort((a, b) => b.requests - a.requests).slice(0, usageRowLimit);
+    $("#usage-status").textContent = items.length > usageRowLimit
+      ? `共 ${items.length} 条，仅显示前 ${usageRowLimit} 条（按请求数降序）。`
+      : `共 ${items.length} 条（按请求数降序）。`;
+  }
+  for (const item of rows) {
     const row = node("tr");
-    for (const key of ["key", "requests", "errors", "input", "output", "cache_read", "cache_write"]) {
+    addCell(row, memberNames.get(item.key) || item.key);
+    for (const key of ["requests", "errors", "input", "output", "cache_read", "cache_write"]) {
       addCell(row, String(item[key]));
     }
     body.append(row);
