@@ -77,7 +77,7 @@ func (h *handler) serve(w http.ResponseWriter, r *http.Request) {
 	var memberID, model string
 	defer func() {
 		h.d.Metrics.Counter("fp_requests_total", "status", result.status).Inc()
-		if h.d.Usage == nil || r.URL.Path == "/v1/models" {
+		if memberID == "" || h.d.Usage == nil || r.URL.Path == "/v1/models" {
 			return
 		}
 		record := store.UsageRecord{
@@ -247,7 +247,7 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, rewritten Rewr
 		if errors.Is(context.Cause(ctx), errFirstByteTimeout) {
 			result.status = "timeout"
 		}
-		lease.Report(pool.Outcome{Kind: pool.Network})
+		lease.Report(pool.Outcome{Kind: pool.Network, Message: "network error"})
 		result.retry = true
 		return result
 	}
@@ -267,13 +267,13 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, rewritten Rewr
 			if errors.Is(context.Cause(ctx), errFirstByteTimeout) {
 				result.status = "timeout"
 			}
-			lease.Report(pool.Outcome{Kind: pool.ServerError})
+			lease.Report(pool.Outcome{Kind: pool.ServerError, Message: "upstream stream read error"})
 			result.retry = true
 			return result
 		}
 		firstError := event.Name == "error"
 		if firstError && canRetry {
-			lease.Report(pool.Outcome{Kind: pool.ServerError})
+			lease.Report(pool.Outcome{Kind: pool.ServerError, Message: "upstream SSE error"})
 			result.code, result.header, result.body, result.retry = resp.StatusCode, resp.Header.Clone(), event.Raw, true
 			return result
 		}
@@ -289,24 +289,26 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, rewritten Rewr
 			result.status = "canceled"
 		case errors.Is(pumpErr, ErrIdleTimeout):
 			result.status = "timeout"
-			lease.Report(pool.Outcome{Kind: pool.ServerError})
+			lease.Report(pool.Outcome{Kind: pool.ServerError, Message: "idle timeout"})
+			_, _ = io.WriteString(w, "\n\n")
 			WriteSSEError(w, "api_error", "upstream idle timeout")
 		case pumpErr != nil || !result.meter.SawStop || result.meter.ErrType != "" || firstError:
 			result.status = "upstream_error"
-			lease.Report(pool.Outcome{Kind: pool.ServerError})
+			lease.Report(pool.Outcome{Kind: pool.ServerError, Message: "upstream stream error"})
 			if result.meter.ErrType == "" && !firstError {
+				_, _ = io.WriteString(w, "\n\n")
 				WriteSSEError(w, "api_error", "upstream stream ended unexpectedly")
 			}
 		default:
 			result.status = "ok"
-			lease.Report(pool.Outcome{Kind: pool.OK})
+			lease.Report(pool.Outcome{Kind: pool.OK, Message: "upstream success"})
 		}
 		return result
 	}
+	body, err := readResponse(resp.Body)
 	if timer != nil {
 		timer.Stop()
 	}
-	body, err := readResponse(resp.Body)
 	if r.Context().Err() != nil {
 		result.status, result.code = "canceled", 0
 		return result
@@ -315,7 +317,7 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, rewritten Rewr
 		if errors.Is(context.Cause(ctx), errFirstByteTimeout) {
 			result.status = "timeout"
 		}
-		lease.Report(pool.Outcome{Kind: pool.ServerError})
+		lease.Report(pool.Outcome{Kind: pool.ServerError, Message: "upstream response read error"})
 		result.retry = true
 		return result
 	}
@@ -327,7 +329,7 @@ func (h *handler) attempt(w http.ResponseWriter, r *http.Request, rewritten Rewr
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		result.status, result.meter = "ok", ParseUsage(body)
-		lease.Report(pool.Outcome{Kind: pool.OK})
+		lease.Report(pool.Outcome{Kind: pool.OK, Message: "upstream success"})
 	} else {
 		result.status = "client_error"
 	}

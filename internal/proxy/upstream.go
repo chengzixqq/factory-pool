@@ -56,7 +56,7 @@ func classifyResponse(code int, body []byte, up config.Upstream, retry string) (
 			}
 		}
 	}
-	outcome := pool.Outcome{RetryAfter: retryAfter(retry)}
+	outcome := pool.Outcome{RetryAfter: retryAfter(retry), Message: "upstream " + strconv.Itoa(code)}
 	switch {
 	case code == 402 || quota:
 		outcome.Kind = pool.Quota

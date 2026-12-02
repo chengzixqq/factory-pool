@@ -271,6 +271,27 @@ func TestAuthBearerAndXAPIKey(t *testing.T) {
 		}
 	})
 }
+func TestUnauthenticatedRequestsSkipUsage(t *testing.T) {
+	withProxy(t, nil, func(t *testing.T, f *proxyFixture) {
+		for _, path := range []string{"/v1/messages", "/v1/messages/count_tokens"} {
+			for _, authorization := range []string{"", "Bearer unknown"} {
+				req := httptest.NewRequest("POST", path, strings.NewReader(jsonRequest))
+				req.Header.Set("Authorization", authorization)
+				w := httptest.NewRecorder()
+				NewHandler(f.d).ServeHTTP(w, req)
+				requireErrorType(t, w, 401, "authentication_error")
+			}
+		}
+		if rows := f.usage.records(); len(rows) != 0 {
+			t.Errorf("unauthenticated requests recorded %d usage rows, want 0", len(rows))
+		}
+		var out bytes.Buffer
+		f.d.Metrics.WriteText(&out)
+		if !strings.Contains(out.String(), "fp_requests_total{status=\"client_error\"} 4\n") {
+			t.Errorf("unauthenticated requests missing from metrics: %q", out.String())
+		}
+	})
+}
 func TestFailoverOn429BeforeOutput(t *testing.T) {
 	withProxy(t, []string{"A", "B"}, func(t *testing.T, f *proxyFixture) {
 		f.pin(t, "A")
@@ -312,6 +333,10 @@ func TestErrorFirstEventFailsOver(t *testing.T) {
 		w := f.request("POST", "/v1/messages", streamRequest)
 		if w.Code != 200 || w.Body.String() != strings.Join(mockupstream.DefaultStreamEvents("mock-model"), "") || len(messageRequests(f)) != 2 {
 			t.Fatalf("first-error failover = %d %q", w.Code, w.Body.String())
+		}
+		snap, _ := f.p.Get("A")
+		if snap.LastError != "upstream SSE error" {
+			t.Errorf("first-event error reason = %q", snap.LastError)
 		}
 		requireUsage(t, f, "ok", 42, 5)
 	})
@@ -404,6 +429,9 @@ func TestNoFailoverAfterOutput(t *testing.T) {
 		snap, _ := f.p.Get("A")
 		if snap.State != pool.Cooling {
 			t.Fatal("idle timeout did not report server error")
+		}
+		if snap.LastError != "idle timeout" {
+			t.Errorf("idle timeout reason = %q", snap.LastError)
 		}
 	})
 }
@@ -619,18 +647,23 @@ func TestUpstreamResponseClassification(t *testing.T) {
 		body, retry string
 		state       pool.State
 		delay       time.Duration
+		message     string
 	}{
-		{"forbidden", 403, `{"error":{"message":"denied"}}`, "", pool.NeedsLogin, 0},
-		{"forbidden quota", 403, `{"error":{"message":"USAGE LIMIT reached"}}`, "", pool.Cooling, time.Hour},
-		{"payment required", 402, `{}`, "", pool.Cooling, time.Hour},
-		{"rate seconds", 429, `{}`, "17", pool.Cooling, 17 * time.Second},
-		{"rate http date", 429, `{}`, "Sat, 01 Jan 2000 00:00:23 GMT", pool.Cooling, 23 * time.Second},
-		{"quota retry after", 429, `{"error":{"message":"quota"}}`, "19", pool.Cooling, 19 * time.Second},
-		{"server error", 503, `{"error":{"message":"busy"}}`, "", pool.Cooling, 30 * time.Second},
+		{"unauthorized", 401, `{"error":{"message":"expired"}}`, "", pool.NeedsLogin, 0, "upstream 401"},
+		{"forbidden", 403, `{"error":{"message":"denied"}}`, "", pool.NeedsLogin, 0, "upstream 403"},
+		{"forbidden quota", 403, `{"error":{"message":"USAGE LIMIT reached"}}`, "", pool.Cooling, time.Hour, "upstream 403"},
+		{"payment required", 402, `{}`, "", pool.Cooling, time.Hour, "upstream 402"},
+		{"rate seconds", 429, `{}`, "17", pool.Cooling, 17 * time.Second, "upstream 429"},
+		{"rate http date", 429, `{}`, "Sat, 01 Jan 2000 00:00:23 GMT", pool.Cooling, 23 * time.Second, "upstream 429"},
+		{"quota retry after", 429, `{"error":{"message":"quota"}}`, "19", pool.Cooling, 19 * time.Second, "upstream 429"},
+		{"server error", 503, `{"error":{"message":"busy"}}`, "", pool.Cooling, 30 * time.Second, "upstream 503"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withProxy(t, []string{"A"}, func(t *testing.T, f *proxyFixture) {
 				f.d.Cfg.MaxFailover = 0
+				if tc.code == 401 {
+					f.p.UpdateToken("A", f.access["A"], "", time.Now().Add(time.Hour), 2)
+				}
 				f.m.Script("A", mockupstream.Behavior{Status: tc.code, Body: tc.body, RetryAfter: tc.retry})
 				start := time.Now()
 				w := f.request("POST", "/v1/messages", jsonRequest)
@@ -641,8 +674,8 @@ func TestUpstreamResponseClassification(t *testing.T) {
 				if tc.delay > 0 && snap.CooldownUntil.Sub(start) != tc.delay {
 					t.Fatalf("cooldown=%v, want %v", snap.CooldownUntil.Sub(start), tc.delay)
 				}
-				if strings.Contains(snap.LastError, "message") || strings.Contains(snap.LastError, "quota\"") {
-					t.Fatal("upstream body was persisted as account error")
+				if snap.LastError != tc.message {
+					t.Errorf("account error reason = %q, want %q", snap.LastError, tc.message)
 				}
 				requireUsage(t, f, "upstream_error", 0, 0)
 			})
@@ -692,6 +725,9 @@ func TestFailoverExhaustionAndNetworkError(t *testing.T) {
 				if snap.State != pool.Cooling || snap.CooldownUntil.Sub(time.Now()) != 10*time.Second {
 					t.Fatal("network error did not cool account")
 				}
+				if snap.LastError != "network error" {
+					t.Errorf("network error reason = %q", snap.LastError)
+				}
 			}
 			requireUsage(t, f, "upstream_error", 0, 0)
 		})
@@ -712,7 +748,66 @@ func TestFirstEventTimeoutClosesUpstream(t *testing.T) {
 		}
 		<-canceled
 		requireUsage(t, f, "timeout", 0, 0)
+		snap, _ := f.p.Get("A")
+		if snap.LastError != "upstream stream read error" {
+			t.Errorf("first-event timeout reason = %q", snap.LastError)
+		}
 	})
+}
+func TestResponseBodyTimeoutAfterHeaders(t *testing.T) {
+	for _, tc := range []struct {
+		name, request string
+		code          int
+	}{
+		{"non-stream success", jsonRequest, 200},
+		{"rate limit error", streamRequest, 429},
+		{"server error", streamRequest, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withProxy(t, []string{"A"}, func(t *testing.T, f *proxyFixture) {
+				f.d.Cfg.MaxFailover, f.d.Cfg.FirstByteTimeout = 0, 150*time.Millisecond
+				canceled := make(chan struct{})
+				var body *observedBody
+				f.d.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					reader, writer := io.Pipe()
+					body = &observedBody{ReadCloser: reader}
+					go func() {
+						<-r.Context().Done()
+						writer.CloseWithError(r.Context().Err())
+						close(canceled)
+					}()
+					return &http.Response{StatusCode: tc.code, Header: http.Header{"Content-Type": {"application/json"}}, Body: body}, nil
+				})}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := httptest.NewRequest("POST", "/v1/messages", strings.NewReader(tc.request)).WithContext(ctx)
+				req.Header.Set("Authorization", "Bearer "+memberKey)
+				w := httptest.NewRecorder()
+				done := make(chan struct{})
+				start := time.Now()
+				go func() { defer close(done); NewHandler(f.d).ServeHTTP(w, req) }()
+				time.Sleep(150 * time.Millisecond)
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					cancel()
+					<-done
+					t.Fatal("response body read still blocked after FirstByteTimeout")
+				}
+				requireErrorType(t, w, 502, "api_error")
+				if time.Since(start) != 150*time.Millisecond || body == nil || !body.closed.Load() {
+					t.Fatal("response body timeout did not bound read and close upstream body")
+				}
+				<-canceled
+				requireUsage(t, f, "timeout", 0, 0)
+				snap, _ := f.p.Get("A")
+				if snap.LastError != "upstream response read error" {
+					t.Errorf("response body timeout reason = %q", snap.LastError)
+				}
+			})
+		})
+	}
 }
 func TestClientCancelBeforeFirstEvent(t *testing.T) {
 	withProxy(t, []string{"A"}, func(t *testing.T, f *proxyFixture) {
@@ -744,6 +839,68 @@ func TestClientCancelBeforeFirstEvent(t *testing.T) {
 type brokenReader struct{}
 
 func (brokenReader) Read([]byte) (int, error) { return 0, errors.New("upstream read failure") }
+func TestPartialStreamEndsWithParseableError(t *testing.T) {
+	for _, tc := range []struct {
+		name, status, message string
+		broken, idle          bool
+	}{
+		{name: "EOF", status: "upstream_error", message: "upstream stream ended unexpectedly"},
+		{name: "read failure", status: "upstream_error", message: "upstream stream ended unexpectedly", broken: true},
+		{name: "idle timeout", status: "timeout", message: "upstream idle timeout", idle: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withProxy(t, []string{"A", "B"}, func(t *testing.T, f *proxyFixture) {
+				first := mockupstream.DefaultStreamEvents("mock-model")[0]
+				const partial = "event: content_block_delta\ndata: {\"delta\":"
+				var calls atomic.Int64
+				var body *observedBody
+				if tc.idle {
+					f.d.Cfg.StreamIdleTimeout = 150 * time.Millisecond
+					f.d.HTTP = hangingTransport([]string{first, partial}, &calls, make(chan struct{}), &body)
+				} else {
+					f.d.HTTP = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+						calls.Add(1)
+						var source io.Reader = strings.NewReader(first + partial)
+						if tc.broken {
+							source = io.MultiReader(source, brokenReader{})
+						}
+						body = &observedBody{ReadCloser: io.NopCloser(source)}
+						return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: body}, nil
+					})}
+				}
+				w := f.request("POST", "/v1/messages", streamRequest)
+				if w.Code != 200 || calls.Load() != 1 || body == nil || !body.closed.Load() {
+					t.Fatal("partial stream was retried or left open")
+				}
+				reader := bufio.NewReader(w.Body)
+				errorEvents := 0
+				for {
+					event, err := PeekFirstEvent(reader, 1<<20)
+					if errors.Is(err, io.EOF) {
+						break
+					}
+					if err != nil {
+						t.Fatalf("parse downstream SSE: %v", err)
+					}
+					if event.Name == "error" {
+						errorEvents++
+						var payload struct {
+							Type  string
+							Error struct{ Type, Message string }
+						}
+						if json.Unmarshal(event.Data, &payload) != nil || payload.Type != "error" || payload.Error.Type != "api_error" || payload.Error.Message != tc.message {
+							t.Fatal("terminal error event has invalid JSON payload")
+						}
+					}
+				}
+				if errorEvents != 1 {
+					t.Errorf("parseable SSE error events = %d, want 1", errorEvents)
+				}
+				requireUsage(t, f, tc.status, 42, 0)
+			})
+		})
+	}
+}
 func TestStreamTerminationAndBodyClosure(t *testing.T) {
 	for _, tc := range []struct {
 		name, suffix string
@@ -775,7 +932,13 @@ func TestStreamTerminationAndBodyClosure(t *testing.T) {
 				if tc.want != "ok" && !strings.Contains(w.Body.String(), "event: error\n") {
 					t.Fatal("stream failure was not surfaced as SSE error")
 				}
-				requireUsage(t, f, tc.want, 42, 0)
+				row := requireUsage(t, f, tc.want, 42, 0)
+				if tc.want == "upstream_error" {
+					snap, _ := f.p.Get(row.AccountID)
+					if snap.LastError != "upstream stream error" {
+						t.Errorf("stream termination reason = %q", snap.LastError)
+					}
+				}
 			})
 		})
 	}
