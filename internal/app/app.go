@@ -349,6 +349,12 @@ func (a *App) Run(ctx context.Context) error {
 		a.client.CloseIdleConnections()
 		return errors.Join(err, a.store.Close())
 	}
+	// The only startup signal an operator gets: without it a restart leaves
+	// an empty log and nothing confirms the pool actually loaded.
+	s := a.pool.Stats()
+	a.log.Info("listening",
+		"addr", l.Addr().String(), "data_dir", a.cfg.DataDir, "safe_mode", a.SafeMode(),
+		"active", s.Active, "cooling", s.Cooling, "needs_login", s.NeedsLogin, "disabled", s.Disabled)
 	return a.serve(ctx, l)
 }
 

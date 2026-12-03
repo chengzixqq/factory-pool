@@ -70,6 +70,16 @@
 3. `http.Server` 未设置 `ReadHeaderTimeout` / `IdleTimeout`。
 4. **在线备份是否阻塞写协程**：需要约 100 万行用量数据才能观察，适合在 Task 15
    的真实流量上做。
+5. **compose 没有健康检查**（2026-12-03 部署时发现）。镜像是 `FROM scratch`，没有
+   shell 也没有 curl，所以容器级 healthcheck 需要先给二进制加一个自检开关
+   （例如 `factory-pool -healthcheck`，自己请求 `/healthz` 后按结果退出）。补上之后
+   `restart: unless-stopped` 才能重启「进程活着但卡死」的实例，nginx 前置也才能用
+   `depends_on: service_healthy`。同宿主机的 devin-pool 有健康检查，可作参照。
+6. **对团队暴露的方式尚未决定**（2026-12-03 部署时发现）。服务当前只绑
+   `127.0.0.1:8080`。同宿主机的 devin-pool 用一个独立的 `compose.ip.yaml` 覆盖文件
+   把回环端口 reset 掉，再挂一个 nginx TLS 前置绑公网 IP，容器 `read_only` +
+   `cap_drop: ALL` + `no-new-privileges`。照搬这个形态时**必须在 nginx 里拦掉
+   `/admin/` 和 `/`**，否则管理台会跟着上公网——规范明确禁止这一点。
 
 ## 4. 已知必须接受的行为（不是缺陷，但要知道）
 
